@@ -6,7 +6,7 @@
 .weight-display {
     position: relative;
     padding: 6px;
-    border-radius: 4px;
+    clip-path: polygon(0.5rem 0, 100% 0, 100% 100%, 0 100%, 0 0.5rem);
     background: rgba(0, 0, 0, 0.1);
     transition: background 0.3s ease;
 }
@@ -39,7 +39,7 @@
 .weight-bar {
     height: 8px;
     background: rgba(0, 0, 0, 0.2);
-    border-radius: 4px;
+    clip-path: polygon(4px 0, 100% 0, 100% calc(100% - 4px), calc(100% - 4px) 100%, 0 100%, 0 4px);
     overflow: hidden;
     margin: 4px 0;
 }
@@ -81,7 +81,7 @@
 .weight-system-container.vehicle-weight {
     padding: 6px;
     background: rgba(0, 0, 0, 0.2);
-    border-radius: 4px;
+    clip-path: polygon(0.5rem 0, 100% 0, 100% 100%, 0 100%, 0 0.5rem);
 }
 
 .weight-system-container.vehicle-weight .ws-display-row {
@@ -118,7 +118,7 @@
     font-weight: bold;
     padding: 1px 3px;
     background: rgba(0, 0, 0, 0.3);
-    border-radius: 2px;
+    clip-path: polygon(5px 0, 100% 0, 100% 100%, 0 100%, 0 5px);
     cursor: default;
 }
 
@@ -176,7 +176,7 @@
     width: 150px;
     height: 8px;
     background: rgba(0, 0, 0, 0.2);
-    border-radius: 3px;
+    clip-path: polygon(4px 0, 100% 0, 100% calc(100% - 4px), calc(100% - 4px) 100%, 0 100%, 0 4px);
     overflow: hidden;
     vertical-align: middle;
 }
@@ -416,6 +416,14 @@ li.item.ws-drag-over.ws-drag-over-bad {
 }
 
 .weight-system-fields input[type="number"] {
+    width: 70px;
+    padding: 2px 4px;
+    border: 1px solid #ccc;
+    border-radius: 3px;
+    font-size: 12px;
+}
+
+.weight-system-fields input.additional-weight-input {
     width: 70px;
     padding: 2px 4px;
     border: 1px solid #ccc;

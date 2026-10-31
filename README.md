@@ -5,8 +5,6 @@
 <p align="center">
   A weight system module for Cyberpunk RED, made by MMuton.
 </p>
-<!-- START doctoc generated TOC please keep comment here to allow auto update -->
-<!-- DON'T EDIT THIS SECTION, INSTEAD RE-RUN doctoc TO UPDATE -->
 
 ## Table of Contents
 
@@ -14,8 +12,6 @@
 - [Features](#features)
 - [Known Issues](#known-issues)
 - [Disclaimer](#disclaimer)
-
-<!-- END doctoc generated TOC please keep comment here to allow auto update -->
 
 ## Introduction
 

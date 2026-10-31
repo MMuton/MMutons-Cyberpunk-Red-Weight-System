@@ -57,6 +57,20 @@ function fmt(value) {
     return rounded.endsWith(".0") ? rounded.slice(0, -2) : rounded;
 }
 
+function parseAdjustment(value) {
+    if (typeof value === "number") return Number.isFinite(value) ? { value, percent: false } : null;
+    const text = String(value ?? "").trim().replace(",", ".");
+    if (text === "") return { value: 0, percent: false };
+    const match = text.match(/^([+-]?(?:\d+\.?\d*|\.\d+))\s*(%?)$/);
+    if (!match) return null;
+    return { value: Number(match[1]), percent: match[2] === "%" };
+}
+
+function formatAdjustment(upgradeData) {
+    const value = num(upgradeData?.additionalWeight, 0);
+    return upgradeData?.additionalWeightPercent ? `${value}%` : `${value}`;
+}
+
 class WeightSystemCompendiumCloner extends FormApplication {
     static get defaultOptions() {
         return foundry.utils.mergeObject(super.defaultOptions, {
@@ -209,6 +223,16 @@ class WeightSystem {
             default: false
         });
 
+        game.settings.register(MODULE_ID, "twoStateEquip", {
+            name: "Two-State Equipping (Equipped / Carried)",
+            hint: "Clicking the equip icon on the Gear tab switches between Equipped and Carried only. The system's 'Owned' state is renamed to 'Carried'. Items already in the system's own Carried state keep it until clicked. Equipped items put into a container become Carried, and equipping an item takes it out of its container. Requires reload.",
+            scope: "world",
+            config: true,
+            type: Boolean,
+            default: false,
+            requiresReload: true
+        });
+
         game.settings.register(MODULE_ID, "groupContainerContents", {
             name: "Group Items Under Their Container",
             hint: "Show containers in their own Containers section on the Gear tab, with the items inside each one listed directly under it. When off, items stay in their normal categories and show a container marker instead. (Per user.)",
@@ -235,8 +259,15 @@ class WeightSystem {
         Hooks.on("ready", this.onReady.bind(this));
         Hooks.on("renderActorSheet", this.onInitialRender.bind(this));
         Hooks.on("renderItemSheet", this.onRenderItemSheet.bind(this));
+        Hooks.on("renderItemSheet", this.onRenderItemSheetEquip.bind(this));
+        Hooks.once("i18nInit", () => this.applyTwoStateLabels());
+        Hooks.once("setup", () => {
+            this.applyTwoStateLabels();
+            this.patchEquipCycle();
+        });
 
         Hooks.on("preCreateItem", this.onPreCreateItem.bind(this));
+        Hooks.on("preUpdateItem", this.onPreUpdateItemEquip.bind(this));
         Hooks.on("createItem", (item, options) => this.onItemChange(item, null, options));
         Hooks.on("updateItem", (item, changes, options, userId) => {
             this.cleanupAfterItemUpdate(item, changes, userId);
@@ -246,6 +277,75 @@ class WeightSystem {
             this.cleanupAfterItemDelete(item, userId);
             this.onItemChange(item, null, options);
         });
+    }
+
+    static twoStateEquipEnabled() {
+        try {
+            return game.settings.get(MODULE_ID, "twoStateEquip") === true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    static applyTwoStateLabels() {
+        if (!this.twoStateEquipEnabled() || this._twoStateLabelsApplied) return;
+        const key = "CPR.global.equipState.owned";
+        const carried = game.i18n.localize("CPR.global.equipState.carried");
+        if (!carried || carried === "CPR.global.equipState.carried") return;
+        for (const table of [game.i18n.translations, game.i18n._fallback]) {
+            if (!table || typeof table !== "object") continue;
+            if (key in table) table[key] = carried;
+            foundry.utils.setProperty(table, key, carried);
+        }
+        this._twoStateLabelsApplied = true;
+    }
+
+    static patchEquipCycle() {
+        if (!this.twoStateEquipEnabled()) return;
+        const Sheet = game.cpr?.apps?.CPRCharacterActorSheet;
+        const original = Sheet?.prototype?._cycleEquipState;
+        if (typeof original !== "function") {
+            console.warn("Weight System: Could not find the system's equip cycle; Two-State Equipping is inactive.");
+            return;
+        }
+        if (original._wsTwoState) return;
+        const patched = function (event) {
+            const itemId = Sheet._getItemId?.(event) ?? event?.currentTarget?.closest?.("[data-item-id]")?.dataset?.itemId;
+            const item = itemId ? this.actor?.items?.get(itemId) : null;
+            if (!item || item.system?.equipped !== "owned") return original.call(this, event);
+            item.system.equipped = "carried";
+            try {
+                return original.call(this, event);
+            } catch (error) {
+                item.system.equipped = "owned";
+                throw error;
+            }
+        };
+        patched._wsTwoState = true;
+        Sheet.prototype._cycleEquipState = patched;
+    }
+
+    static onPreUpdateItemEquip(item, changes) {
+        if (!this.twoStateEquipEnabled()) return;
+        if (foundry.utils.getProperty(changes, "system.equipped") !== "equipped") return;
+        const source = item._source?.system;
+        if (!source || !("equipped" in source) || source.equipped === "equipped") return;
+        const containerId = item._source?.flags?.[MODULE_ID]?.containedIn ?? item.getFlag(MODULE_ID, "containedIn");
+        if (!containerId) return;
+        const flagChanges = foundry.utils.getProperty(changes, `flags.${MODULE_ID}`);
+        if (flagChanges && ("containedIn" in flagChanges || "-=containedIn" in flagChanges)) return;
+        foundry.utils.setProperty(changes, `flags.${MODULE_ID}.-=containedIn`, null);
+        if (game.settings.get(MODULE_ID, "showContainerNotifications")) {
+            const container = item.parent?.items?.get(containerId);
+            ui.notifications.info(`${item.name} equipped and taken out of ${container?.name || "container"}`);
+        }
+    }
+
+    static onRenderItemSheetEquip(app, html) {
+        if (!this.twoStateEquipEnabled()) return;
+        const select = html.find('select[name="system.equipped"]');
+        if (!select.length || select.val() === "carried") return;
+        select.find('option[value="carried"]').remove();
     }
 
     static onReady() {
@@ -420,10 +520,13 @@ class WeightSystem {
             const upgradeData = installed.getFlag(MODULE_ID, "upgradeData") || {};
             let add = 0;
             if (!upgradeData.weightlessWhenAttached) add += this.getBaseWeight(installed) * this.getQuantity(installed);
-            add += num(upgradeData.additionalWeight, 0);
+            const adjustment = num(upgradeData.additionalWeight, 0);
+            add += upgradeData.additionalWeightPercent ? this.getBaseWeight(item) * adjustment / 100 : adjustment;
             if (add !== 0) {
                 total += add;
-                names.push(installed.name);
+                names.push(upgradeData.additionalWeightPercent && adjustment !== 0
+                    ? `${installed.name} (${adjustment > 0 ? "+" : ""}${adjustment}%)`
+                    : installed.name);
             }
         }
         return { total, names };
@@ -577,7 +680,7 @@ class WeightSystem {
             return { ok: false, reason: `This ${this.getContainerTypeLabel(entry.data.containerType)} cannot hold ${item.type} items!` };
         }
         const load = this.containerLoad(ctx, container.id, item.id);
-        const itemWeight = this.computeItem(ctx, item).carried;
+        const itemWeight = this.storageWeight(ctx, item);
         if (load + itemWeight > entry.data.capacity + 1e-9) {
             return { ok: false, reason: `Container capacity exceeded! (${fmt(load + itemWeight)}/${fmt(entry.data.capacity)} units)` };
         }
@@ -596,6 +699,26 @@ class WeightSystem {
         return result.sort((a, b) => a.name.localeCompare(b.name));
     }
 
+    static unequipsWhenStored(item) {
+        return this.twoStateEquipEnabled() && item.system?.equipped === "equipped";
+    }
+
+    static storageWeight(ctx, item) {
+        if (!this.unequipsWhenStored(item)) return this.computeItem(ctx, item).carried;
+        const probe = Object.create(item, { system: { value: { ...item.system, equipped: "owned" } } });
+        return this.computeItem({ ...ctx, cache: new Map() }, probe).carried;
+    }
+
+    static async untrackArmor(item) {
+        const actor = item.parent;
+        if (item.type !== "armor" || !item.system?.isTracked || typeof actor?.updateTrackedArmor !== "function") return;
+        let location = null;
+        if (item.system.isHeadLocation) location = "head";
+        else if (item.system.isBodyLocation) location = "body";
+        else if (item.system.isShield) location = "shield";
+        if (location) await actor.updateTrackedArmor(location);
+    }
+
     static async putItemInContainer(item, containerId) {
         const actor = item.parent;
         if (!actor) return false;
@@ -612,14 +735,28 @@ class WeightSystem {
             return false;
         }
 
-        await item.setFlag(MODULE_ID, "containedIn", containerId);
+        const unequip = this.unequipsWhenStored(item);
+        if (unequip) {
+            await this.untrackArmor(item);
+            const updates = [{ _id: item.id, "system.equipped": "owned", [`flags.${MODULE_ID}.containedIn`]: containerId }];
+            const installed = typeof item.recursiveGetAllInstalledItems === "function" ? item.recursiveGetAllInstalledItems() : [];
+            for (const child of installed) {
+                if (child?.id && child.system?.equipped !== undefined && child.system.equipped !== "owned") {
+                    updates.push({ _id: child.id, "system.equipped": "owned" });
+                }
+            }
+            await actor.updateEmbeddedDocuments("Item", updates);
+        } else {
+            await item.setFlag(MODULE_ID, "containedIn", containerId);
+        }
 
         if (game.settings.get(MODULE_ID, "showContainerNotifications")) {
             const data = ctx.containers.get(containerId).data;
+            const action = unequip ? "unequipped and put into" : "put into";
             if (data.containerType !== "multi" && data.weightReduction === 0) {
-                ui.notifications.info(`${item.name} put into ${container.name} (${this.getContainerTypeLabel(data.containerType)} - weightless!)`);
+                ui.notifications.info(`${item.name} ${action} ${container.name} (${this.getContainerTypeLabel(data.containerType)} - weightless!)`);
             } else {
-                ui.notifications.info(`${item.name} put into ${container.name}`);
+                ui.notifications.info(`${item.name} ${action} ${container.name}`);
             }
         }
         return true;
@@ -1447,7 +1584,8 @@ class WeightSystem {
                     </div>
                     <div class="ws-field">
                         <label>Additional adjustment to item:</label>
-                        <input type="number" class="additional-weight-input" value="${esc(num(upgradeData.additionalWeight, 0))}" step="0.1"${dis}>
+                        <input type="text" class="additional-weight-input" value="${esc(formatAdjustment(upgradeData))}" placeholder="-1 or -20%"${dis}>
+                        <span class="ws-hint">units, or % of the item's weight</span>
                     </div>
                 </div>`;
         }
@@ -1607,7 +1745,15 @@ class WeightSystem {
 
         html.find(".additional-weight-input").on("change", safely(async (event) => {
             const current = item.getFlag(MODULE_ID, "upgradeData") || {};
-            await setFlag("upgradeData", { ...current, additionalWeight: num(event.target.value, 0) });
+            const parsed = parseAdjustment(event.target.value);
+            if (!parsed) {
+                ui.notifications.warn(`"${event.target.value}" isn't a valid adjustment. Use a number like -1 or a percentage like -20%.`);
+                event.target.value = formatAdjustment(current);
+                return;
+            }
+            const next = { ...current, additionalWeight: parsed.value, additionalWeightPercent: parsed.percent };
+            event.target.value = formatAdjustment(next);
+            await setFlag("upgradeData", next);
         }));
     }
 
@@ -1859,9 +2005,11 @@ class WeightSystem {
 
             if (matchedData.upgrade) {
                 const config = matchedData.upgrade;
+                const adjustment = parseAdjustment(config.additionalWeight) || { value: 0, percent: false };
                 flags.upgradeData = {
                     weightlessWhenAttached: config.weightlessWhenAttached || false,
-                    additionalWeight: num(config.additionalWeight, 0)
+                    additionalWeight: adjustment.value,
+                    additionalWeightPercent: adjustment.percent
                 };
                 upgradeCount++;
                 console.log(`Weight System: Upgrade "${src.name}" (weightless: ${flags.upgradeData.weightlessWhenAttached})`);
