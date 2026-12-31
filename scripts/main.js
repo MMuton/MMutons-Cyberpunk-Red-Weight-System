@@ -1,6 +1,8 @@
 const MODULE_ID = "mmutons-cyberpunk-red-weight-system";
 const VAS_ID = "mmutons-cyberpunk-red-vas";
 
+const { ApplicationV2, DialogV2 } = foundry.applications.api;
+
 const CONTAINER_CATEGORIES = ["ammo", "armor", "clothing", "cyberdeck", "cyberware", "drug", "gear", "upgrade", "program", "weapon"];
 
 const ITEM_TYPE_TO_CATEGORY = { itemUpgrade: "upgrade" };
@@ -71,17 +73,26 @@ function formatAdjustment(upgradeData) {
     return upgradeData?.additionalWeightPercent ? `${value}%` : `${value}`;
 }
 
-class WeightSystemCompendiumCloner extends FormApplication {
-    static get defaultOptions() {
-        return foundry.utils.mergeObject(super.defaultOptions, {
-            id: "weight-system-compendium-cloner",
-            title: "Clone Compendium with Weights",
-            template: "templates/generic.html",
-            width: 400
-        });
-    }
-    async _updateObject() {}
-    render() {
+function toElement(html) {
+    return html instanceof HTMLElement ? html : html?.[0] ?? null;
+}
+
+function createElement(html) {
+    const template = document.createElement("template");
+    template.innerHTML = html.trim();
+    return template.content.firstElementChild;
+}
+
+function childMatching(parent, selector) {
+    return [...(parent?.children ?? [])].find(child => child.matches(selector)) ?? null;
+}
+
+function findTab(html, name) {
+    return toElement(html)?.querySelector(`.tab[data-tab="${name}"]`) ?? null;
+}
+
+class WeightSystemCompendiumCloner extends ApplicationV2 {
+    async render() {
         WeightSystem.openCompendiumClonerDialog();
         return this;
     }
@@ -92,7 +103,6 @@ class WeightSystem {
 
     static updateTimeouts = new Map();
     static notificationCooldowns = new Map();
-    static itemActiveTabs = new Map();
 
     static initialize() {
         console.log("MMuton's Weight System | Initializing...");
@@ -144,13 +154,14 @@ class WeightSystem {
             range: { min: 5, max: 200, step: 5 }
         });
 
-        game.settings.register(MODULE_ID, "enableContainers", {
-            name: "Enable Container System",
-            hint: "Allow items to be containers that reduce weight",
+        game.settings.register(MODULE_ID, "maxCarryCapacity", {
+            name: "Maximum Carry Capacity",
+            hint: "Upper limit on any character's carry capacity, whatever their BODY or cyberware bonuses. 0 = no limit.",
             scope: "world",
             config: true,
-            type: Boolean,
-            default: true
+            type: Number,
+            default: 0,
+            onChange: () => WeightSystem.onCapacityRulesChanged()
         });
 
         game.settings.register(MODULE_ID, "equippedWeaponWeight", {
@@ -204,6 +215,36 @@ class WeightSystem {
             default: false
         });
 
+        game.settings.register(MODULE_ID, "immobilizeAtDoubleCapacity", {
+            name: "Can't Move at Double Capacity",
+            hint: "A character carrying twice their carry capacity or more can't move their token (e.g. capacity 10, carrying 20). The GM can still move them.",
+            scope: "world",
+            config: true,
+            type: Boolean,
+            default: false,
+            onChange: () => WeightSystem.refreshAllImmobile()
+        });
+
+        game.settings.register(MODULE_ID, "overencumbranceInjury", {
+            name: "Add Critical Injury upon Over-encumbrance",
+            hint: "When a character goes over their carry capacity, the Critical Injury named below is added to them. It is removed again once they are back under capacity.",
+            scope: "world",
+            config: true,
+            type: Boolean,
+            default: false,
+            onChange: () => WeightSystem.syncAllOverencumbranceInjuries()
+        });
+
+        game.settings.register(MODULE_ID, "overencumbranceInjuryName", {
+            name: "Over-encumbrance Critical Injury Name",
+            hint: "Exact name of the Critical Injury to add. It has to be in the Items sidebar (Items Directory).",
+            scope: "world",
+            config: true,
+            type: String,
+            default: "",
+            onChange: () => WeightSystem.syncAllOverencumbranceInjuries({ replace: true })
+        });
+
         game.settings.register(MODULE_ID, "vehicleCargoCapacity", {
             name: "Vehicle Cargo Capacity",
             hint: "Maximum cargo capacity for vehicles. Only works with MMuton's CPR Vehicle Actor Sheet installed.",
@@ -214,11 +255,23 @@ class WeightSystem {
             range: { min: 10, max: 500, step: 10 }
         });
 
-        game.settings.register(MODULE_ID, "showContainerNotifications", {
-            name: "Show Container Move Notifications",
-            hint: "Show a pop-up when an item is put into or taken out of a container. Warnings (wrong type, full, etc.) are always shown.",
+        game.settings.register(MODULE_ID, "popupNotifications", {
+            name: "Pop-up Notifications",
+            hint: "Full: every pop-up, including overweight warnings and items going in and out of containers. Minimal: only when something you tried didn't happen (can't move, container full, etc.). None: no pop-ups, problems are written to the console (F12) instead.",
             scope: "world",
             config: true,
+            type: String,
+            choices: {
+                "full": "Full",
+                "minimal": "Minimal",
+                "none": "None"
+            },
+            default: "minimal"
+        });
+
+        game.settings.register(MODULE_ID, "showContainerNotifications", {
+            scope: "world",
+            config: false,
             type: Boolean,
             default: false
         });
@@ -241,8 +294,8 @@ class WeightSystem {
             type: Boolean,
             default: true,
             onChange: () => {
-                for (const app of Object.values(ui.windows)) {
-                    if (app instanceof ActorSheet && app.rendered) app.render(false);
+                for (const app of foundry.applications.instances.values()) {
+                    if (app instanceof foundry.applications.sheets.ActorSheetV2) app.render();
                 }
             }
         });
@@ -257,18 +310,38 @@ class WeightSystem {
 
     static registerHooks() {
         Hooks.on("ready", this.onReady.bind(this));
-        Hooks.on("renderActorSheet", this.onInitialRender.bind(this));
-        Hooks.on("renderItemSheet", this.onRenderItemSheet.bind(this));
-        Hooks.on("renderItemSheet", this.onRenderItemSheetEquip.bind(this));
+        Hooks.on("renderActorSheetV2", this.onInitialRender.bind(this));
+        Hooks.on("renderItemSheetV2", this.onRenderItemSheet.bind(this));
+        Hooks.on("renderItemSheetV2", this.onRenderItemSheetEquip.bind(this));
         Hooks.once("i18nInit", () => this.applyTwoStateLabels());
         Hooks.once("setup", () => {
             this.applyTwoStateLabels();
             this.patchEquipCycle();
+            this.patchTokenDrag();
+        });
+        Hooks.on("preMoveToken", this.onPreMoveToken.bind(this));
+        Hooks.on("refreshToken", (token) => this.refreshImmobileIndicator(token));
+        Hooks.on("canvasReady", () => this.refreshAllImmobile());
+        Hooks.on("updateActor", (actor, changes) => {
+            if (!game.settings.get(MODULE_ID, "enableWeightSystem")) return;
+            if (!foundry.utils.hasProperty(changes, "system.stats.body")) return;
+            this.scheduleInjurySync(actor);
+            this.scheduleImmobileRefresh(actor);
         });
 
+        Hooks.once("ready", () => {
+            for (const actor of game.actors) this.patchBagStacking(actor);
+        });
+        Hooks.on("createActor", (actor) => this.patchBagStacking(actor));
         Hooks.on("preCreateItem", this.onPreCreateItem.bind(this));
+        Hooks.on("preCreateItem", this.trackBagCopy.bind(this));
+        Hooks.on("preDeleteItem", this.trackBagMove.bind(this));
         Hooks.on("preUpdateItem", this.onPreUpdateItemEquip.bind(this));
-        Hooks.on("createItem", (item, options) => this.onItemChange(item, null, options));
+        Hooks.on("createItem", (item, options, userId) => {
+            this.matchBagCopy(item, userId);
+            this.cleanupAfterItemCreate(item, userId);
+            this.onItemChange(item, null, options);
+        });
         Hooks.on("updateItem", (item, changes, options, userId) => {
             this.cleanupAfterItemUpdate(item, changes, userId);
             this.onItemChange(item, changes, options);
@@ -277,6 +350,18 @@ class WeightSystem {
             this.cleanupAfterItemDelete(item, userId);
             this.onItemChange(item, null, options);
         });
+    }
+
+    static notify(type, message, { fullOnly = false } = {}) {
+        const mode = game.settings.get(MODULE_ID, "popupNotifications");
+        if (mode === "full" || (mode === "minimal" && !fullOnly)) ui.notifications[type](message);
+        else if (!fullOnly && type !== "info") console[type](`MMuton's Weight System | ${message}`);
+    }
+
+    static async migrateNotificationSetting() {
+        if (!game.users.activeGM?.isSelf || !game.settings.get(MODULE_ID, "showContainerNotifications")) return;
+        await game.settings.set(MODULE_ID, "popupNotifications", "full");
+        await game.settings.set(MODULE_ID, "showContainerNotifications", false);
     }
 
     static twoStateEquipEnabled() {
@@ -316,9 +401,8 @@ class WeightSystem {
             item.system.equipped = "carried";
             try {
                 return original.call(this, event);
-            } catch (error) {
+            } finally {
                 item.system.equipped = "owned";
-                throw error;
             }
         };
         patched._wsTwoState = true;
@@ -335,22 +419,22 @@ class WeightSystem {
         const flagChanges = foundry.utils.getProperty(changes, `flags.${MODULE_ID}`);
         if (flagChanges && ("containedIn" in flagChanges || "-=containedIn" in flagChanges)) return;
         foundry.utils.setProperty(changes, `flags.${MODULE_ID}.-=containedIn`, null);
-        if (game.settings.get(MODULE_ID, "showContainerNotifications")) {
-            const container = item.parent?.items?.get(containerId);
-            ui.notifications.info(`${item.name} equipped and taken out of ${container?.name || "container"}`);
-        }
+        const container = item.parent?.items?.get(containerId);
+        WeightSystem.notify("info", `${item.name} equipped and taken out of ${container?.name || "container"}`, { fullOnly: true });
     }
 
     static onRenderItemSheetEquip(app, html) {
         if (!this.twoStateEquipEnabled()) return;
-        const select = html.find('select[name="system.equipped"]');
-        if (!select.length || select.val() === "carried") return;
-        select.find('option[value="carried"]').remove();
+        const select = toElement(html).querySelector('select[name="system.equipped"]');
+        if (!select || select.value === "carried") return;
+        select.querySelector('option[value="carried"]')?.remove();
     }
 
     static onReady() {
+        this.migrateNotificationSetting();
         if (!game.settings.get(MODULE_ID, "enableWeightSystem")) return;
         console.log("MMuton's Weight System | Ready and enabled");
+        this.syncAllOverencumbranceInjuries();
     }
 
     static readSettings() {
@@ -367,7 +451,7 @@ class WeightSystem {
     }
 
     static isVehicleSheet(app, html) {
-        return html?.hasClass?.("vas-vehicle") || app?.constructor?.name === "VehicleSheet";
+        return toElement(html)?.classList.contains("vas-vehicle") || app?.constructor?.name === "VehicleSheet";
     }
 
     static normalizeIcon(icon) {
@@ -440,10 +524,11 @@ class WeightSystem {
         return item.type !== "ammo" && this.isInstalled(ctx, item);
     }
 
-    static computeItem(ctx, item) {
-        const cached = ctx.cache.get(item.id);
+    static computeItem(ctx, item, equippedOverride = null) {
+        const cached = equippedOverride ? null : ctx.cache.get(item.id);
         if (cached) return cached;
 
+        const equipped = equippedOverride ?? item.system?.equipped;
         const { settings } = ctx;
         const base = this.getBaseWeight(item);
         const qty = this.getQuantity(item);
@@ -456,7 +541,7 @@ class WeightSystem {
             hidden = true;
         } else if (ctx.vehicle) {
             unit = this.applyVehicleRules(ctx, item, base, reasons);
-        } else if (settings.excludeOwned && item.system?.equipped === "owned") {
+        } else if (settings.excludeOwned && equipped === "owned") {
             unit = 0;
             hidden = true;
         } else if (item.type === "cyberware" && this.isInstalled(ctx, item)) {
@@ -469,7 +554,7 @@ class WeightSystem {
             reasons.push(settings.includeUpgradeWeight
                 ? `Installed in ${parent?.name || "item"} (counted there)`
                 : `Installed in ${parent?.name || "item"}`);
-        } else if (item.type === "clothing" && item.system?.equipped === "equipped") {
+        } else if (item.type === "clothing" && equipped === "equipped") {
             unit = 0;
             reasons.push("Worn (weightless)");
         } else {
@@ -481,7 +566,7 @@ class WeightSystem {
                     hidden = false;
                 }
             }
-            if ((item.type === "weapon" || item.type === "armor") && item.system?.equipped === "equipped") {
+            if ((item.type === "weapon" || item.type === "armor") && equipped === "equipped") {
                 const m = settings.equippedMultiplier;
                 if (m !== 1) {
                     unit = unit * m;
@@ -505,7 +590,7 @@ class WeightSystem {
         }
 
         const result = { base, qty, unit, carried, total: unit * qty, reasons, hidden };
-        ctx.cache.set(item.id, result);
+        if (!equippedOverride) ctx.cache.set(item.id, result);
         return result;
     }
 
@@ -595,7 +680,9 @@ class WeightSystem {
             const body = actor.system.stats?.body?.value ?? 10;
             baseCapacity = body * game.settings.get(MODULE_ID, "baseWeightMultiplier");
         }
-        return baseCapacity + this.getCapacityBonus(actor, ctx);
+        const capacity = baseCapacity + this.getCapacityBonus(actor, ctx);
+        const cap = Number(game.settings.get(MODULE_ID, "maxCarryCapacity")) || 0;
+        return cap > 0 ? Math.min(capacity, cap) : capacity;
     }
 
     static getCapacityBonus(actor, ctx = null) {
@@ -704,9 +791,7 @@ class WeightSystem {
     }
 
     static storageWeight(ctx, item) {
-        if (!this.unequipsWhenStored(item)) return this.computeItem(ctx, item).carried;
-        const probe = Object.create(item, { system: { value: { ...item.system, equipped: "owned" } } });
-        return this.computeItem({ ...ctx, cache: new Map() }, probe).carried;
+        return this.computeItem(ctx, item, this.unequipsWhenStored(item) ? "owned" : null).carried;
     }
 
     static async untrackArmor(item) {
@@ -724,14 +809,14 @@ class WeightSystem {
         if (!actor) return false;
         const container = actor.items.get(containerId);
         if (!container) {
-            ui.notifications.error("Container not found!");
+            WeightSystem.notify("error", "Container not found!");
             return false;
         }
 
         const ctx = this.buildContext(actor, { vehicle: this.isVehicleSheet(actor.sheet, actor.sheet?.element) });
         const check = this.canPutInContainer(ctx, item, container);
         if (!check.ok) {
-            ui.notifications.warn(check.reason);
+            WeightSystem.notify("warn", check.reason);
             return false;
         }
 
@@ -750,15 +835,11 @@ class WeightSystem {
             await item.setFlag(MODULE_ID, "containedIn", containerId);
         }
 
-        if (game.settings.get(MODULE_ID, "showContainerNotifications")) {
-            const data = ctx.containers.get(containerId).data;
-            const action = unequip ? "unequipped and put into" : "put into";
-            if (data.containerType !== "multi" && data.weightReduction === 0) {
-                ui.notifications.info(`${item.name} ${action} ${container.name} (${this.getContainerTypeLabel(data.containerType)} - weightless!)`);
-            } else {
-                ui.notifications.info(`${item.name} ${action} ${container.name}`);
-            }
-        }
+        const data = ctx.containers.get(containerId).data;
+        const action = unequip ? "unequipped and put into" : "put into";
+        const weightless = data.containerType !== "multi" && data.weightReduction === 0;
+        const suffix = weightless ? ` (${this.getContainerTypeLabel(data.containerType)} - weightless!)` : "";
+        WeightSystem.notify("info", `${item.name} ${action} ${container.name}${suffix}`, { fullOnly: true });
         return true;
     }
 
@@ -766,9 +847,7 @@ class WeightSystem {
         const containerId = item.getFlag(MODULE_ID, "containedIn");
         const container = item.parent?.items.get(containerId);
         await item.unsetFlag(MODULE_ID, "containedIn");
-        if (game.settings.get(MODULE_ID, "showContainerNotifications")) {
-            ui.notifications.info(`${item.name} removed from ${container?.name || "container"}`);
-        }
+        WeightSystem.notify("info", `${item.name} removed from ${container?.name || "container"}`, { fullOnly: true });
     }
 
     static async showContainerDialog(item) {
@@ -780,7 +859,7 @@ class WeightSystem {
         const compatible = this.getCompatibleContainers(ctx, item);
 
         if (compatible.length === 0) {
-            ui.notifications.warn(`No compatible containers found for ${item.type} items!`);
+            WeightSystem.notify("warn", `No compatible containers found for ${item.type} items!`);
             return;
         }
 
@@ -792,10 +871,10 @@ class WeightSystem {
                 <button type="button" class="ws-dialog-button" data-container-id="${esc(container.id)}">
                     <span class="ws-dialog-icon">${this.renderContainerIcon(data.icon)}</span>
                     <span class="ws-dialog-text">
-                        <div class="ws-dialog-name">${esc(container.name)}</div>
-                        <div class="ws-dialog-sub">
+                        <span class="ws-dialog-name">${esc(container.name)}</span>
+                        <span class="ws-dialog-sub">
                             ${esc(this.getContainerTypeLabel(data.containerType))}${isWeightless ? ' - <span class="ws-weightless">Weightless!</span>' : ""} | ${fmt(load)}/${fmt(data.capacity)} units
-                        </div>
+                        </span>
                     </span>
                 </button>`;
         }).join("");
@@ -805,92 +884,106 @@ class WeightSystem {
                 <div class="ws-dialog-inner">
                     <h3 class="ws-dialog-title">Select Container for ${esc(item.name)}</h3>
                     <p class="ws-dialog-desc">Moving <strong>${esc(item.name)}</strong> (${esc(item.type)}) into container...</p>
-                    <button type="button" class="ws-dialog-button ws-dialog-cancel">Cancel</button>
                     ${containerButtons}
                 </div>
             </div>`;
 
-        const dialog = new Dialog({
-            title: "Put Item in Container",
+        DialogV2.wait({
+            classes: ["ws-container-dialog"],
+            window: { title: "Put Item in Container" },
+            position: { width: 400 },
             content,
-            buttons: {},
-            render: (html) => {
-                html.closest(".dialog").addClass("ws-container-dialog");
-                html.find(".ws-dialog-cancel").on("click", () => dialog.close());
-                html.find(".ws-dialog-button[data-container-id]").on("click", async (event) => {
-                    const containerId = event.currentTarget.dataset.containerId;
-                    dialog.close();
-                    await this.putItemInContainer(item, containerId);
-                });
+            buttons: [{ action: "cancel", label: "Cancel", class: "ws-dialog-button ws-dialog-cancel" }],
+            render: (event, dialog) => {
+                for (const button of dialog.element.querySelectorAll(".ws-dialog-button[data-container-id]")) {
+                    button.addEventListener("click", async () => {
+                        dialog.close();
+                        await this.putItemInContainer(item, button.dataset.containerId);
+                    });
+                }
             }
         });
-        dialog.render(true);
     }
 
     static closeContextMenu() {
-        $(".weight-system-context-menu").remove();
-        $(document).off(".ws-menu");
+        this.contextMenu?.controller.abort();
+        this.contextMenu?.element.remove();
+        this.contextMenu = null;
     }
 
+    static contextMenu = null;
+    static boundRows = new WeakSet();
+
     static bindContextMenu(rows, actor) {
-        rows.off("contextmenu.weight-system").on("contextmenu.weight-system", (event) => {
-            const row = event.currentTarget;
-            if (event.target.closest?.("li.item, .item") !== row) return;
-            const item = actor.items.get(row.dataset.itemId || row.dataset.documentId);
-            if (!item) return;
+        for (const row of rows) {
+            if (this.boundRows.has(row)) continue;
+            this.boundRows.add(row);
+            row.addEventListener("contextmenu", (event) => this.onRowContextMenu(event, row, actor));
+        }
+    }
 
-            const vehicle = this.isVehicleSheet(actor.sheet, actor.sheet?.element);
-            const ctx = this.buildContext(actor, { vehicle });
-            const menuItems = [];
-            if (this.getCompatibleContainers(ctx, item).length > 0) {
-                menuItems.push({
-                    icon: "fa-box",
-                    name: ctx.containedIn.has(item.id) ? "Move to Another Container" : "Put in Container",
-                    callback: () => this.showContainerDialog(item)
-                });
-            }
-            if (ctx.containedIn.has(item.id)) {
-                menuItems.push({ icon: "fa-box-open", name: "Remove from Container", callback: () => this.removeFromContainer(item) });
-            }
-            if (menuItems.length === 0) return;
+    static onRowContextMenu(event, row, actor) {
+        if (event.target.closest("li.item, .item") !== row) return;
+        const item = actor.items.get(row.dataset.itemId);
+        if (!item?.isOwner) return;
 
-            event.preventDefault();
-            event.stopPropagation();
-            this.closeContextMenu();
-
-            const menu = $(`<div class="weight-system-context-menu">${menuItems.map((m, i) =>
-                `<div class="menu-item" data-index="${i}"><i class="fas ${m.icon}"></i> ${esc(m.name)}</div>`).join("")}</div>`);
-            menu.css({ left: `${event.clientX}px`, top: `${event.clientY}px` });
-            $("body").append(menu);
-
-            menu.find(".menu-item").on("click", (e) => {
-                const entry = menuItems[Number(e.currentTarget.dataset.index)];
-                this.closeContextMenu();
-                entry?.callback();
+        const vehicle = this.isVehicleSheet(actor.sheet, actor.sheet?.element);
+        const ctx = this.buildContext(actor, { vehicle });
+        const menuItems = [];
+        if (this.getCompatibleContainers(ctx, item).length > 0) {
+            menuItems.push({
+                icon: "fa-box",
+                name: ctx.containedIn.has(item.id) ? "Move to Another Container" : "Put in Container",
+                callback: () => this.showContainerDialog(item)
             });
+        }
+        if (ctx.containedIn.has(item.id)) {
+            menuItems.push({ icon: "fa-box-open", name: "Remove from Container", callback: () => this.removeFromContainer(item) });
+        }
+        if (menuItems.length === 0) return;
 
-            setTimeout(() => {
-                $(document)
-                    .on("mousedown.ws-menu", (e) => { if (!$(e.target).closest(".weight-system-context-menu").length) this.closeContextMenu(); })
-                    .on("keydown.ws-menu", (e) => { if (e.key === "Escape") this.closeContextMenu(); })
-                    .on("wheel.ws-menu", () => this.closeContextMenu());
-            }, 0);
-        });
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeContextMenu();
+
+        const element = createElement(`<div class="weight-system-context-menu">${menuItems.map((m, i) =>
+            `<div class="menu-item" data-index="${i}"><i class="fas ${m.icon}"></i> ${esc(m.name)}</div>`).join("")}</div>`);
+        element.style.left = `${event.clientX}px`;
+        element.style.top = `${event.clientY}px`;
+        document.body.append(element);
+
+        for (const entry of element.querySelectorAll(".menu-item")) {
+            entry.addEventListener("click", () => {
+                this.closeContextMenu();
+                menuItems[Number(entry.dataset.index)]?.callback();
+            });
+        }
+
+        const controller = new AbortController();
+        const { signal } = controller;
+        this.contextMenu = { element, controller };
+        document.addEventListener("mousedown", (e) => { if (!element.contains(e.target)) this.closeContextMenu(); }, { signal, capture: true });
+        document.addEventListener("keydown", (e) => {
+            if (e.key !== "Escape") return;
+            e.preventDefault();
+            e.stopPropagation();
+            this.closeContextMenu();
+        }, { signal, capture: true });
+        document.addEventListener("wheel", () => this.closeContextMenu(), { signal, capture: true, passive: true });
     }
 
     static addItemContextMenus(app, html) {
         if (!game.settings.get(MODULE_ID, "enableWeightSystem")) return;
-        const gearTab = html.find('.tab[data-tab="gear"]');
-        this.bindContextMenu(gearTab.find("li.item[data-item-id]"), app.actor);
+        const gearTab = findTab(html, "gear");
+        if (gearTab) this.bindContextMenu(gearTab.querySelectorAll("li.item[data-item-id]"), app.actor);
     }
 
     static addVehicleItemContextMenus(app, html, actor) {
-        const cargoTab = html.find('.tab[data-tab="cargo"]');
-        if (cargoTab.length === 0) return;
-        this.bindContextMenu(cargoTab.find(".item[data-item-id]"), actor);
+        const cargoTab = findTab(html, "cargo");
+        if (cargoTab) this.bindContextMenu(cargoTab.querySelectorAll(".item[data-item-id]"), actor);
     }
 
-    static async onInitialRender(app, html, data) {
+    static async onInitialRender(app, html, data, options) {
         if (!game.settings.get(MODULE_ID, "enableWeightSystem")) return;
         const actor = app.actor;
         if (!actor) return;
@@ -899,10 +992,14 @@ class WeightSystem {
             await this.onRenderVehicleSheet(app, html, data);
             return;
         }
+        if (actor.type === "container") {
+            this.applyContainedMarkers(html, actor);
+            return;
+        }
         if (actor.type !== "character") return;
 
-        const gearTab = html.find('.tab[data-tab="gear"]');
-        if (gearTab.length === 0) return;
+        const gearTab = findTab(html, "gear");
+        if (!gearTab) return;
 
         const ctx = this.buildContext(actor);
         const weightData = this.calculateActorWeightSync(actor, ctx);
@@ -913,44 +1010,60 @@ class WeightSystem {
         this.applyContainerIndicators(gearTab, ctx);
         this.bindContainerDragDrop(gearTab, actor, app);
         this.addItemContextMenus(app, html);
+        this.keepGearScroll(app, gearTab, options);
         this.maybeNotifyOverweight(actor, weightData);
     }
 
+    static gearScroll = new WeakMap();
+
+    static keepGearScroll(app, gearTab, options) {
+        const list = gearTab.querySelector(".gear-tab-data");
+        if (!list) return;
+        if (options?.isFirstRender) this.gearScroll.delete(app);
+        const saved = this.gearScroll.get(app);
+        if (saved?.list === list) return;
+        if (saved) list.scrollTop = saved.top;
+        const state = { list, top: saved?.top ?? 0 };
+        this.gearScroll.set(app, state);
+        list.addEventListener("scroll", () => {
+            if (list.offsetParent) state.top = list.scrollTop;
+        }, { passive: true });
+    }
+
     static async addWeightDisplay(app, html) {
-        const gearTab = html.find('.tab[data-tab="gear"]');
-        if (gearTab.length === 0) return;
-        this.renderWeightDisplay(gearTab, app.actor, this.calculateActorWeightSync(app.actor));
+        const gearTab = findTab(html, "gear");
+        if (gearTab) this.renderWeightDisplay(gearTab, app.actor, this.calculateActorWeightSync(app.actor));
     }
 
     static renderWeightDisplay(gearTab, actor, weightData) {
-        let container = gearTab.find(".weight-system-container").first();
-        if (container.length === 0) {
+        let container = gearTab.querySelector(".weight-system-container");
+        if (!container) {
             const syncButton = game.settings.get(MODULE_ID, "showSyncButton")
                 ? '<button type="button" class="weight-recalculate-btn" data-tooltip="Sync weights from compendiums and Items Directory"><i class="fa-solid fa-rotate"></i></button>'
                 : "";
-            container = $(`
+            container = createElement(`
                 <div class="weight-system-container">
                     <div class="weight-display">
-                        <div class="ws-display-row">
-                            <span><strong>Capacity:</strong></span>
-                            <span class="ws-capacity-text"></span>
-                        </div>
+                        <strong>Capacity:</strong>
                         <div class="weight-bar"><div class="weight-fill"></div></div>
-                        <div class="ws-overweight-warning">⚠️ OVERWEIGHT!</div>
+                        <span class="ws-capacity-text"></span>
+                        <span class="ws-overweight-warning"><i class="fas fa-triangle-exclamation"></i> OVERWEIGHT!</span>
                         ${syncButton}
                     </div>
                 </div>`);
             gearTab.prepend(container);
-            container.find(".weight-recalculate-btn").on("click", () => this.recalculateWeightsFromDirectory(actor));
+            container.querySelector(".weight-recalculate-btn")?.addEventListener("click", () => this.recalculateWeightsFromDirectory(actor));
         }
 
-        const overweight = weightData.status === "overweight";
-        container.find(".weight-display").toggleClass("overweight", overweight);
-        container.find(".ws-capacity-text").text(`${weightData.current}/${weightData.max} units`);
-        container.find(".weight-fill").css({
-            width: `${Math.min(weightData.percentage, 100)}%`,
-            background: this.getWeightBarColor(weightData.percentage)
-        });
+        container.querySelector(".weight-display").classList.toggle("overweight", weightData.status === "overweight");
+        container.querySelector(".ws-capacity-text").textContent = `${weightData.current}/${weightData.max} units`;
+        this.fillWeightBar(container, weightData);
+    }
+
+    static fillWeightBar(container, weightData) {
+        const fill = container.querySelector(".weight-fill");
+        fill.style.width = `${Math.min(weightData.percentage, 100)}%`;
+        fill.style.background = this.getWeightBarColor(weightData.percentage);
     }
 
     static maybeNotifyOverweight(actor, weightData) {
@@ -960,8 +1073,262 @@ class WeightSystem {
         }
         const last = this.notificationCooldowns.get(actor.id);
         if (last && Date.now() - last < 30000) return;
-        ui.notifications.warn(`${actor.name} is carrying too much weight! (${weightData.current}/${weightData.max} units)`);
+        WeightSystem.notify("warn", `${actor.name} is carrying too much weight! (${weightData.current}/${weightData.max} units)`, { fullOnly: true });
         this.notificationCooldowns.set(actor.id, Date.now());
+    }
+
+    static injuryPending = new Set();
+    static injuryMissingWarned = new Set();
+
+    static overencumbranceInjuryEnabled() {
+        try {
+            return game.settings.get(MODULE_ID, "enableWeightSystem")
+                && game.settings.get(MODULE_ID, "overencumbranceInjury") === true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    static isInjuryResponsibleUser(actor) {
+        const activeGM = game.users.activeGM;
+        if (activeGM) return activeGM.isSelf;
+        const owner = game.users
+            .filter(u => u.active && actor.testUserPermission(u, "OWNER"))
+            .sort((a, b) => a.id.localeCompare(b.id))[0];
+        return owner?.isSelf ?? false;
+    }
+
+    static findOverencumbranceInjurySource() {
+        const name = String(game.settings.get(MODULE_ID, "overencumbranceInjuryName") ?? "").trim();
+        if (!name) return null;
+        const lower = name.toLowerCase();
+        const matches = game.items.filter(i => i.name?.trim().toLowerCase() === lower);
+        return matches.find(i => i.type === "criticalInjury") ?? matches[0] ?? null;
+    }
+
+    static async syncOverencumbranceInjury(actor, { replace = false } = {}) {
+        if (!actor || actor.documentName !== "Actor" || actor.type !== "character") return;
+        if (actor.flags["item-piles"]?.data?.enabled) return;
+        if (!this.isInjuryResponsibleUser(actor)) return;
+        if (this.injuryPending.has(actor.uuid)) return;
+
+        this.injuryPending.add(actor.uuid);
+        try {
+            const existing = actor.items.filter(i => i.getFlag(MODULE_ID, "overencumbranceInjury"));
+            const enabled = this.overencumbranceInjuryEnabled();
+            const overweight = enabled && this.calculateActorWeightSync(actor).status === "overweight";
+            const source = overweight ? this.findOverencumbranceInjurySource() : null;
+
+            const stale = existing.filter(i => !overweight || replace || (source && i.name !== source.name));
+            if (stale.length) await actor.deleteEmbeddedDocuments("Item", stale.map(i => i.id));
+            if (!overweight) return;
+
+            if (!source) {
+                const name = game.settings.get(MODULE_ID, "overencumbranceInjuryName");
+                const key = String(name ?? "");
+                if (game.user.isGM && !this.injuryMissingWarned.has(key)) {
+                    this.injuryMissingWarned.add(key);
+                    WeightSystem.notify("warn", key.trim()
+                        ? `Weight System: No item named "${key.trim()}" found in the Items sidebar, so no over-encumbrance injury was added.`
+                        : "Weight System: 'Add Critical Injury upon Over-encumbrance' is on, but no injury name is set.");
+                }
+                return;
+            }
+
+            const stillHas = existing.some(i => !stale.includes(i));
+            const manualCopy = actor.items.some(i => !i.getFlag(MODULE_ID, "overencumbranceInjury")
+                && i.type === source.type && i.name === source.name);
+            if (stillHas || manualCopy) return;
+
+            const data = source.toObject();
+            delete data._id;
+            delete data.folder;
+            delete data.sort;
+            delete data.ownership;
+            foundry.utils.setProperty(data, `flags.${MODULE_ID}.overencumbranceInjury`, true);
+            foundry.utils.setProperty(data, "_stats.duplicateSource", source.uuid);
+            await actor.createEmbeddedDocuments("Item", [data]);
+            WeightSystem.notify("warn", `${actor.name} is over-encumbered and gained the injury "${source.name}".`, { fullOnly: true });
+        } catch (e) {
+            console.warn("Weight System: Could not update over-encumbrance injury", e);
+        } finally {
+            this.injuryPending.delete(actor.uuid);
+        }
+    }
+
+    static scheduleInjurySync(actor) {
+        if (!actor || actor.type !== "character") return;
+        const hasFlagged = actor.items.some(i => i.getFlag(MODULE_ID, "overencumbranceInjury"));
+        if (!this.overencumbranceInjuryEnabled() && !hasFlagged) return;
+        const key = `injury:${actor.uuid}`;
+        clearTimeout(this.updateTimeouts.get(key));
+        this.updateTimeouts.set(key, setTimeout(() => {
+            this.updateTimeouts.delete(key);
+            this.syncOverencumbranceInjury(actor);
+        }, 250));
+    }
+
+    static async syncAllOverencumbranceInjuries({ replace = false } = {}) {
+        if (!game.ready) return;
+        for (const actor of game.actors) {
+            if (actor.type === "character") await this.syncOverencumbranceInjury(actor, { replace });
+        }
+        for (const token of canvas?.scene?.tokens ?? []) {
+            if (!token.actorLink && token.actor?.type === "character") {
+                await this.syncOverencumbranceInjury(token.actor, { replace });
+            }
+        }
+    }
+
+
+    static immobileCache = new Map();
+    static IMMOBILE_ICON_KEY = "_wsImmobileIcon";
+    static lastImmobileWarning = 0;
+
+    static immobilizeEnabled() {
+        try {
+            return game.settings.get(MODULE_ID, "enableWeightSystem")
+                && game.settings.get(MODULE_ID, "immobilizeAtDoubleCapacity") === true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    static computeImmobile(actor) {
+        if (!actor || actor.type !== "character" || !this.immobilizeEnabled()) return null;
+        if (actor.flags["item-piles"]?.data?.enabled) return null;
+        const weight = this.calculateActorWeightSync(actor);
+        const limit = weight.max * 2;
+        const immobile = limit > 0 ? weight.current >= limit : weight.current > 0;
+        return immobile ? { current: weight.current, limit: Math.round(limit * 10) / 10 } : null;
+    }
+
+    static isImmobile(tokenDoc) {
+        const actor = tokenDoc?.actor;
+        if (!actor) return null;
+        const state = this.computeImmobile(actor);
+        this.immobileCache.set(actor.uuid, !!state);
+        return state;
+    }
+
+    static immobileCanBypass(user = game.user) {
+        return !!user?.isGM;
+    }
+
+    static warnImmobile(tokenDoc, state) {
+        const now = Date.now();
+        if (now - this.lastImmobileWarning < 1500) return;
+        this.lastImmobileWarning = now;
+        const name = tokenDoc?.name ?? tokenDoc?.actor?.name ?? "This character";
+        WeightSystem.notify("warn", `${name} is carrying too much to move (${state.current}/${state.limit} units).`);
+    }
+
+    static canStartDrag(token, user, notify) {
+        if (!this.immobilizeEnabled() || this.immobileCanBypass(user)) return true;
+        const state = this.isImmobile(token.document);
+        if (!state) return true;
+        if (notify) this.warnImmobile(token.document, state);
+        return false;
+    }
+
+    static patchTokenDrag() {
+        const check = (token, user, options) => this.canStartDrag(token, user, options?.notify !== false);
+        if (game.modules.get("lib-wrapper")?.active && typeof libWrapper !== "undefined") {
+            libWrapper.register(MODULE_ID, "foundry.canvas.placeables.Token.prototype._canDragLeftStart", function (wrapped, user, event, options) {
+                return check(this, user, options) && wrapped(user, event, options);
+            }, "MIXED");
+            return;
+        }
+        const proto = foundry.canvas.placeables.Token.prototype;
+        const original = proto._canDragLeftStart;
+        proto._canDragLeftStart = function (user, event, options) {
+            return check(this, user, options) && original.call(this, user, event, options);
+        };
+    }
+
+    static onPreMoveToken(tokenDoc, movement) {
+        const { origin, destination } = movement;
+        if (origin.x === destination.x && origin.y === destination.y) return;
+        if (!this.immobilizeEnabled() || this.immobileCanBypass()) return;
+        const state = this.isImmobile(tokenDoc);
+        if (!state) return;
+        this.warnImmobile(tokenDoc, state);
+        return false;
+    }
+
+    static createImmobileGraphic() {
+        const badge = new PIXI.Container();
+        const disc = new PIXI.Graphics();
+        disc.beginFill(0x000000, 0.65).drawCircle(12, 12, 12).endFill();
+        const glyph = "\uf5cd";
+        const icon = new PIXI.Text(glyph, { fontFamily: "Font Awesome 6 Pro", fontWeight: "900", fontSize: 56, fill: 0xffffff, padding: 8 });
+        icon.anchor.set(0.5);
+        icon.position.set(12, 12);
+        icon.scale.set(13 / 56);
+        badge.addChild(disc, icon);
+        badge.eventMode = "none";
+        document.fonts.load('900 56px "Font Awesome 6 Pro"', glyph).then(() => {
+            if (!icon.destroyed) icon.updateText(false);
+        });
+        return badge;
+    }
+
+    static refreshImmobileIndicator(token) {
+        if (!token || token.destroyed) return;
+        const actor = token.document?.actor;
+        let show = false;
+        if (actor && this.immobilizeEnabled()) {
+            if (!this.immobileCache.has(actor.uuid)) this.immobileCache.set(actor.uuid, !!this.computeImmobile(actor));
+            show = this.immobileCache.get(actor.uuid);
+        }
+        let icon = token[this.IMMOBILE_ICON_KEY];
+        if (!show) {
+            if (icon && !icon.destroyed) icon.visible = false;
+            return;
+        }
+        if (!icon || icon.destroyed) icon = token[this.IMMOBILE_ICON_KEY] = token.addChild(this.createImmobileGraphic());
+        const size = Math.max(14, Math.min(token.w, token.h) * 0.22);
+        icon.scale.set(size / 24);
+        icon.position.set(2, 2);
+        icon.visible = true;
+    }
+
+    static refreshActorTokens(actor) {
+        if (!canvas?.ready) return;
+        for (const token of canvas.tokens.placeables) {
+            if (token.document?.actor === actor || token.document?.actorId === actor.id) this.refreshImmobileIndicator(token);
+        }
+    }
+
+    static scheduleImmobileRefresh(actor) {
+        if (!actor || actor.type !== "character") return;
+        if (!this.immobilizeEnabled() && !this.immobileCache.get(actor.uuid)) return;
+        const key = `immobile:${actor.uuid}`;
+        clearTimeout(this.updateTimeouts.get(key));
+        this.updateTimeouts.set(key, setTimeout(() => {
+            this.updateTimeouts.delete(key);
+            const was = this.immobileCache.get(actor.uuid) === true;
+            const state = this.computeImmobile(actor);
+            this.immobileCache.set(actor.uuid, !!state);
+            this.refreshActorTokens(actor);
+            if (state && !was && actor.isOwner && !game.user.isGM) {
+                WeightSystem.notify("warn", `${actor.name} is carrying too much to move (${state.current}/${state.limit} units).`, { fullOnly: true });
+            }
+        }, 250));
+    }
+
+    static refreshAllImmobile() {
+        this.immobileCache.clear();
+        if (!canvas?.ready) return;
+        for (const token of canvas.tokens.placeables) this.refreshImmobileIndicator(token);
+    }
+
+    static onCapacityRulesChanged() {
+        this.refreshAllImmobile();
+        this.syncAllOverencumbranceInjuries();
+        for (const app of foundry.applications.instances.values()) {
+            if (app instanceof foundry.applications.sheets.ActorSheetV2 && app.actor?.type === "character") app.render();
+        }
     }
 
     static getCollapsedState() {
@@ -984,13 +1351,13 @@ class WeightSystem {
     }
 
     static buildContainersSection(gearTab, ctx) {
-        gearTab.find(".ws-containers-section").remove();
+        gearTab.querySelector(".ws-containers-section")?.remove();
         if (ctx.containers.size === 0) return;
 
-        const rootList = gearTab.find(".gear-tab-data > ol.items-list").first();
-        if (rootList.length === 0) return;
+        const rootList = gearTab.querySelector(".gear-tab-data > ol.items-list");
+        if (!rootList) return;
 
-        const topLevelRow = (id) => rootList.find(`> .collapsible > ol.items-list > li.item[data-item-id="${id}"]`).first();
+        const topLevelRow = (id) => rootList.querySelector(`:scope > .collapsible > ol.items-list > li.item[data-item-id="${id}"]`);
         const actorKey = ctx.actor.uuid;
         const sectionCollapsed = this.isCollapsed(`${actorKey}|section`);
         const loc = (key, fallback) => {
@@ -998,7 +1365,7 @@ class WeightSystem {
             return text === key ? fallback : text;
         };
 
-        const section = $(`
+        const section = createElement(`
             <div class="collapsible ws-containers-section">
                 <li class="items-header flexrow">
                     <span class="item-name gear-name gear-section-header text-nowrap ws-section-toggle" data-tooltip="Show/hide containers">
@@ -1011,44 +1378,48 @@ class WeightSystem {
                 </li>
                 <ol class="items-list ws-containers-list"></ol>
             </div>`);
-        const list = section.find(".ws-containers-list");
+        const list = section.querySelector(".ws-containers-list");
 
         const containers = [...ctx.containers.values()].sort((a, b) => a.item.name.localeCompare(b.item.name));
         let moved = 0;
         for (const entry of containers) {
             const row = topLevelRow(entry.item.id);
-            if (row.length === 0) continue;
+            if (!row) continue;
             const contentsCollapsed = this.isCollapsed(`${actorKey}|${entry.item.id}`);
-            row.removeClass("hide").addClass("ws-container-row").attr("data-ws-container", entry.item.id);
-            if (sectionCollapsed) row.addClass("ws-hidden");
+            row.classList.remove("hide");
+            row.classList.add("ws-container-row");
+            row.classList.toggle("ws-hidden", sectionCollapsed);
+            row.dataset.wsContainer = entry.item.id;
             list.append(row);
             moved++;
 
             const contents = [...entry.contents].sort((a, b) => a.name.localeCompare(b.name));
             for (const item of contents) {
                 const contentRow = topLevelRow(item.id);
-                if (contentRow.length === 0) continue;
-                contentRow.removeClass("hide").addClass("ws-contained").attr("data-ws-in", entry.item.id);
-                if (sectionCollapsed || contentsCollapsed) contentRow.addClass("ws-hidden");
+                if (!contentRow) continue;
+                contentRow.classList.remove("hide");
+                contentRow.classList.add("ws-contained");
+                contentRow.classList.toggle("ws-hidden", sectionCollapsed || contentsCollapsed);
+                contentRow.dataset.wsIn = entry.item.id;
                 list.append(contentRow);
             }
         }
         if (moved === 0) return;
 
-        const gearCategory = rootList.children("div.collapsible").has("#gearTab-gear").first();
-        if (gearCategory.length && gearCategory.parent().is(rootList)) gearCategory.before(section);
+        const gearCategory = rootList.querySelector("#gearTab-gear")?.closest(".gear-tab-data > ol.items-list > div.collapsible");
+        if (gearCategory) gearCategory.before(section);
         else rootList.prepend(section);
 
-        section.find(".ws-section-toggle").on("click", () => {
+        section.querySelector(".ws-section-toggle").addEventListener("click", () => {
             const collapse = !this.isCollapsed(`${actorKey}|section`);
             this.setCollapsed(`${actorKey}|section`, collapse);
-            section.find(".ws-section-icon").toggleClass("fa-plus", collapse).toggleClass("fa-minus", !collapse);
-            list.children("li.item").each((i, el) => {
-                const $el = $(el);
-                const parentId = $el.attr("data-ws-in");
-                const hideContents = parentId && this.isCollapsed(`${actorKey}|${parentId}`);
-                $el.toggleClass("ws-hidden", collapse || !!hideContents);
-            });
+            const icon = section.querySelector(".ws-section-icon");
+            icon.classList.toggle("fa-plus", collapse);
+            icon.classList.toggle("fa-minus", !collapse);
+            for (const row of list.children) {
+                const parentId = row.dataset.wsIn;
+                row.classList.toggle("ws-hidden", collapse || (!!parentId && this.isCollapsed(`${actorKey}|${parentId}`)));
+            }
         });
     }
 
@@ -1062,32 +1433,32 @@ class WeightSystem {
     }
 
     static applyInlineWeights(gearTab, ctx) {
-        gearTab.find(".weight-inline-display").remove();
-        gearTab.find("ol.items-list > li.item[data-item-id]").each((i, el) => {
-            const row = $(el);
-            const item = ctx.actor.items.get(el.dataset.itemId);
-            if (!item) return;
+        gearTab.querySelectorAll(".weight-inline-display").forEach(el => el.remove());
+        for (const row of gearTab.querySelectorAll("ol.items-list > li.item[data-item-id]")) {
+            const item = ctx.actor.items.get(row.dataset.itemId);
+            if (!item) continue;
             const result = this.computeItem(ctx, item);
-            if (result.hidden) return;
-            const target = row.children(".item-detail.gear-data").first();
-            if (target.length > 0) target.prepend(this.weightLabelHtml(result) + " ");
-            else row.children(".item-name").first().append(this.weightLabelHtml(result, "ws-in-name"));
-        });
+            if (result.hidden) continue;
+            const target = childMatching(row, ".item-detail.gear-data");
+            if (target) target.prepend(createElement(this.weightLabelHtml(result)), " ");
+            else childMatching(row, ".item-name")?.append(createElement(this.weightLabelHtml(result, "ws-in-name")));
+        }
     }
 
     static addInlineWeights(html, actor) {
-        const gearTab = html.find('.tab[data-tab="gear"]');
-        if (gearTab.length) this.applyInlineWeights(gearTab, this.buildContext(actor));
+        const gearTab = findTab(html, "gear");
+        if (gearTab) this.applyInlineWeights(gearTab, this.buildContext(actor));
     }
 
     static applyContainerIndicators(gearTab, ctx) {
-        gearTab.find("[data-weight-system-indicator]").remove();
+        gearTab.querySelectorAll("[data-weight-system-indicator]").forEach(el => el.remove());
         const actorKey = ctx.actor.uuid;
+        const findRow = (id) => gearTab.querySelector(`ol.items-list > li.item[data-item-id="${id}"]`);
 
         for (const [id, entry] of ctx.containers) {
-            const row = gearTab.find(`ol.items-list > li.item[data-item-id="${id}"]`).first();
-            if (row.length === 0) continue;
-            row.attr("data-ws-container", id);
+            const row = findRow(id);
+            if (!row) continue;
+            row.dataset.wsContainer = id;
             const { data } = entry;
             const load = this.containerLoad(ctx, id);
             const percentage = data.capacity > 0 ? Math.min((load / data.capacity) * 100, 100) : (load > 0 ? 100 : 0);
@@ -1095,57 +1466,76 @@ class WeightSystem {
             const names = entry.contents.map(i => i.name).join(", ");
             const tooltip = `${this.getContainerTypeLabel(data.containerType)}: ${fmt(load)}/${fmt(data.capacity)} units (${entry.contents.length} items)`
                 + `${isWeightless ? " - Weightless!" : ""}${entry.contents.length ? `<br>Contains: ${esc(names)}` : "<br>Empty"}`;
-            const collapsed = this.isCollapsed(`${actorKey}|${id}`);
-            const toggle = entry.contents.length && row.hasClass("ws-container-row")
-                ? `<a class="ws-toggle-contents" data-tooltip="Show/hide contents"><i class="fas fa-chevron-${collapsed ? "right" : "down"}"></i></a>`
-                : "";
+            const nameCell = childMatching(row, ".item-name");
 
-            if (toggle) {
-                row.children(".item-name").first().append(
-                    `<span class="ws-container-toggle" data-weight-system-indicator="true">${toggle}</span>`);
+            if (entry.contents.length && row.classList.contains("ws-container-row")) {
+                const collapsed = this.isCollapsed(`${actorKey}|${id}`);
+                const toggle = createElement(
+                    `<span class="ws-container-toggle" data-weight-system-indicator="true">`
+                    + `<a class="ws-toggle-contents" data-tooltip="Show/hide contents"><i class="fas fa-chevron-${collapsed ? "right" : "down"}"></i></a></span>`);
+                nameCell?.append(toggle);
+                toggle.querySelector(".ws-toggle-contents").addEventListener("click", (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const collapse = !this.isCollapsed(`${actorKey}|${id}`);
+                    this.setCollapsed(`${actorKey}|${id}`, collapse);
+                    const icon = event.currentTarget.querySelector("i");
+                    icon.classList.toggle("fa-chevron-right", collapse);
+                    icon.classList.toggle("fa-chevron-down", !collapse);
+                    for (const sibling of row.parentElement.children) {
+                        if (sibling.dataset.wsIn === id) sibling.classList.toggle("ws-hidden", collapse);
+                    }
+                });
             }
-            const bar = `<span class="ws-container-indicator ws-in-data" data-weight-system-indicator="true">`
+
+            const bar = createElement(`<span class="ws-container-indicator ws-in-data" data-weight-system-indicator="true">`
                 + `<span class="ws-container-bar" data-tooltip="${esc(tooltip)}">`
                 + `<span class="ws-container-fill" style="width: ${percentage}%; background: ${this.getWeightBarColor(percentage)};"></span>`
-                + `</span></span>`;
-            const dataCell = row.children(".item-detail.gear-data").first();
-            const weightLabel = dataCell.children(".weight-inline-display").first();
-            if (weightLabel.length) weightLabel.after(bar);
-            else if (dataCell.length) dataCell.prepend(bar);
-            else row.children(".item-name").first().append(bar);
-
-            row.find(".ws-toggle-contents").on("click", (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                const collapse = !this.isCollapsed(`${actorKey}|${id}`);
-                this.setCollapsed(`${actorKey}|${id}`, collapse);
-                $(event.currentTarget).find("i").toggleClass("fa-chevron-right", collapse).toggleClass("fa-chevron-down", !collapse);
-                row.parent().children(`li.item[data-ws-in="${id}"]`).toggleClass("ws-hidden", collapse);
-            });
+                + `</span></span>`);
+            const dataCell = childMatching(row, ".item-detail.gear-data");
+            const weightLabel = childMatching(dataCell, ".weight-inline-display");
+            if (weightLabel) weightLabel.after(bar);
+            else if (dataCell) dataCell.prepend(bar);
+            else nameCell?.append(bar);
         }
 
         for (const [itemId, containerId] of ctx.containedIn) {
-            const row = gearTab.find(`ol.items-list > li.item[data-item-id="${itemId}"]`).first();
-            if (row.length === 0) continue;
+            const row = findRow(itemId);
+            if (!row) continue;
             const entry = ctx.containers.get(containerId);
             const isWeightless = entry.data.weightReduction === 0;
-            const grouped = row.closest(".ws-containers-section").length > 0;
-            row.addClass("ws-contained").toggleClass("ws-grouped", grouped).attr("data-ws-in", containerId);
-            row.children(".item-name").first().prepend(
+            const grouped = !!row.closest(".ws-containers-section");
+            row.classList.add("ws-contained");
+            row.classList.toggle("ws-grouped", grouped);
+            row.dataset.wsIn = containerId;
+            childMatching(row, ".item-name")?.prepend(createElement(
                 `<span class="ws-contained-marker" data-weight-system-indicator="true" data-tooltip="${esc(`In container: ${entry.item.name}${isWeightless ? " (Weightless)" : ""}`)}">`
-                + `<span aria-hidden="true">↳</span>${grouped ? "" : this.renderContainerIcon(entry.data.icon)}</span>`);
+                + `<span aria-hidden="true">↳</span>${grouped ? "" : this.renderContainerIcon(entry.data.icon)}</span>`));
+        }
+    }
+
+    static applyContainedMarkers(html, actor) {
+        const ctx = this.buildContext(actor);
+        for (const [itemId, containerId] of ctx.containedIn) {
+            const row = toElement(html)?.querySelector(`.right-content li.item[data-item-id="${itemId}"]`);
+            if (!row || row.querySelector(".ws-contained-marker")) continue;
+            const entry = ctx.containers.get(containerId);
+            row.classList.add("ws-contained");
+            childMatching(row, ".item-name")?.prepend(createElement(
+                `<span class="ws-contained-marker" data-weight-system-indicator="true" data-tooltip="${esc(`In container: ${entry.item.name}`)}">`
+                + `<span aria-hidden="true">↳</span>${this.renderContainerIcon(entry.data.icon)}</span>`));
         }
     }
 
     static addItemContainerIndicators(html, actor) {
-        const gearTab = html.find('.tab[data-tab="gear"]');
-        if (gearTab.length) this.applyContainerIndicators(gearTab, this.buildContext(actor));
+        const gearTab = findTab(html, "gear");
+        if (gearTab) this.applyContainerIndicators(gearTab, this.buildContext(actor));
     }
 
     static getDraggedOwnItem(event, actor) {
         let data;
         try {
-            data = TextEditor.getDragEventData(event.originalEvent ?? event);
+            data = foundry.applications.ux.TextEditor.implementation.getDragEventData(event);
         } catch (e) {
             return null;
         }
@@ -1156,59 +1546,60 @@ class WeightSystem {
     }
 
     static bindContainerDragDrop(gearTab, actor, app) {
-        if (!app.isEditable) return;
+        if (!app.isEditable || this.boundTabs.has(gearTab)) return;
+        this.boundTabs.add(gearTab);
         const targetSelector = "li.item[data-ws-container], li.item[data-ws-in]";
 
         const drag = this.activeDrag;
-        if (drag && drag.actor === actor && !drag.gearTab[0].isConnected) {
+        if (drag && drag.actor === actor && !drag.gearTab.isConnected) {
             const item = actor.items.get(drag.itemId);
             this.clearDragHighlight();
             if (item) this.startDragHighlight(gearTab, actor, item);
         }
 
-        gearTab.off(".ws-drag").on("dragstart.ws-drag", (event) => {
+        gearTab.addEventListener("dragstart", (event) => {
             const row = event.target.closest?.("li.item[data-item-id]");
             const item = row && actor.items.get(row.dataset.itemId);
             this.clearDragHighlight();
-            if (!item) return;
-            this.startDragHighlight(gearTab, actor, item);
+            if (item) this.startDragHighlight(gearTab, actor, item);
+        }, { capture: true });
+
+        gearTab.addEventListener("dragover", (event) => {
+            const row = event.target.closest?.(targetSelector) ?? null;
+            if (row) event.preventDefault();
+            this.updateDragHover(gearTab, row);
         });
 
-        gearTab.off(".ws-drop")
-            .on("dragover.ws-drop", (event) => {
-                const row = event.target.closest?.(targetSelector);
-                if (row) event.preventDefault();
-                this.updateDragHover(gearTab, row);
-            })
-            .on("dragleave.ws-drop", (event) => {
-                const into = event.originalEvent?.relatedTarget ?? event.relatedTarget;
-                if (!into || !gearTab[0].contains(into)) this.updateDragHover(gearTab, null);
-            })
-            .on("drop.ws-drop", async (event) => {
-                this.clearDragHighlight();
-                const item = this.getDraggedOwnItem(event, actor);
-                if (!item) return;
+        gearTab.addEventListener("dragleave", (event) => {
+            if (!gearTab.contains(event.relatedTarget)) this.updateDragHover(gearTab, null);
+        });
 
-                const row = event.target.closest?.(targetSelector);
-                if (row) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    const containerId = row.dataset.wsContainer || row.dataset.wsIn;
-                    if (!containerId || item.id === containerId) return;
-                    if (item.getFlag(MODULE_ID, "containedIn") === containerId && this.isContainer(actor.items.get(containerId))) return;
-                    await this.putItemInContainer(item, containerId);
-                    return;
-                }
+        gearTab.addEventListener("drop", async (event) => {
+            this.clearDragHighlight();
+            const item = this.getDraggedOwnItem(event, actor);
+            if (!item) return;
 
-                const ctx = this.buildContext(actor);
-                if (!ctx.containedIn.has(item.id)) return;
+            const row = event.target.closest?.(targetSelector);
+            if (row) {
                 event.preventDefault();
                 event.stopPropagation();
-                await this.removeFromContainer(item);
-            });
+                const containerId = row.dataset.wsContainer || row.dataset.wsIn;
+                if (!containerId || item.id === containerId) return;
+                if (item.getFlag(MODULE_ID, "containedIn") === containerId && this.isContainer(actor.items.get(containerId))) return;
+                await this.putItemInContainer(item, containerId);
+                return;
+            }
+
+            const ctx = this.buildContext(actor);
+            if (!ctx.containedIn.has(item.id)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            await this.removeFromContainer(item);
+        });
     }
 
     static activeDrag = null;
+    static boundTabs = new WeakSet();
 
     static startDragHighlight(gearTab, actor, item) {
         const ctx = this.buildContext(actor);
@@ -1218,7 +1609,8 @@ class WeightSystem {
             if (id === item.id || id === currentContainer) continue;
             const state = this.canPutInContainer(ctx, item, entry.item).ok ? "ok" : "bad";
             states.set(id, state);
-            gearTab.find(`li.item[data-ws-container="${id}"]`).addClass(state === "ok" ? "ws-drag-ok" : "ws-drag-bad");
+            gearTab.querySelectorAll(`li.item[data-ws-container="${id}"]`)
+                .forEach(row => row.classList.add(state === "ok" ? "ws-drag-ok" : "ws-drag-bad"));
         }
         this.activeDrag = { gearTab, actor, itemId: item.id, states, hoverId: null };
 
@@ -1233,26 +1625,27 @@ class WeightSystem {
 
     static updateDragHover(gearTab, row) {
         const drag = this.activeDrag;
-        if (!drag || drag.gearTab[0] !== gearTab[0]) return;
+        if (!drag || drag.gearTab !== gearTab) return;
         const containerId = row ? (row.dataset.wsContainer || row.dataset.wsIn) : null;
         const hoverId = containerId && drag.states.has(containerId) ? containerId : null;
         if (hoverId === drag.hoverId && (!row || row === drag.hoverRow)) return;
 
-        gearTab.find(".ws-drag-over").removeClass("ws-drag-over ws-drag-over-bad");
+        gearTab.querySelectorAll(".ws-drag-over").forEach(el => el.classList.remove("ws-drag-over", "ws-drag-over-bad"));
         drag.hoverId = hoverId;
         drag.hoverRow = row;
         if (!hoverId) return;
 
-        const cls = drag.states.get(hoverId) === "ok" ? "ws-drag-over" : "ws-drag-over ws-drag-over-bad";
-        gearTab.find(`li.item[data-ws-container="${hoverId}"]`).addClass(cls);
-        if (row && !row.dataset.wsContainer) $(row).addClass(cls);
+        const classes = drag.states.get(hoverId) === "ok" ? ["ws-drag-over"] : ["ws-drag-over", "ws-drag-over-bad"];
+        gearTab.querySelectorAll(`li.item[data-ws-container="${hoverId}"]`).forEach(el => el.classList.add(...classes));
+        if (!row.dataset.wsContainer) row.classList.add(...classes);
     }
 
     static clearDragHighlight() {
         const drag = this.activeDrag;
         if (!drag) return;
         drag.cleanup?.();
-        if (drag.gearTab[0].isConnected) drag.gearTab.find(".ws-drag-ok, .ws-drag-bad, .ws-drag-over").removeClass("ws-drag-ok ws-drag-bad ws-drag-over ws-drag-over-bad");
+        drag.gearTab.querySelectorAll(".ws-drag-ok, .ws-drag-bad, .ws-drag-over")
+            .forEach(el => el.classList.remove("ws-drag-ok", "ws-drag-bad", "ws-drag-over", "ws-drag-over-bad"));
         this.activeDrag = null;
     }
 
@@ -1267,7 +1660,7 @@ class WeightSystem {
             const sheet = actor.sheet;
             if (!sheet?.rendered) return;
             if (needsFull) {
-                sheet.render(false);
+                sheet.render();
                 return;
             }
             if (this.isVehicleSheet(sheet, sheet.element)) {
@@ -1281,8 +1674,8 @@ class WeightSystem {
 
     static async updateWeightDisplayOnly(actor, html) {
         if (actor.type !== "character") return;
-        const gearTab = html.find('.tab[data-tab="gear"]');
-        if (gearTab.length === 0 || gearTab.find(".weight-system-container").length === 0) return;
+        const gearTab = findTab(html, "gear");
+        if (!gearTab?.querySelector(".weight-system-container")) return;
         const ctx = this.buildContext(actor);
         const weightData = this.calculateActorWeightSync(actor, ctx);
         this.renderWeightDisplay(gearTab, actor, weightData);
@@ -1306,30 +1699,28 @@ class WeightSystem {
     }
 
     static renderVehicleWeightDisplay(html, actor, weightData) {
-        const cargoTab = html.find('.tab[data-tab="cargo"]');
-        if (cargoTab.length === 0) return;
+        const cargoTab = findTab(html, "cargo");
+        if (!cargoTab) return;
 
-        let container = cargoTab.find(".weight-system-container.vehicle-weight").first();
-        if (container.length === 0) {
-            container = $(`
+        let container = cargoTab.querySelector(".weight-system-container.vehicle-weight");
+        if (!container) {
+            container = createElement(`
                 <div class="weight-system-container vehicle-weight">
                     <div class="ws-display-row">
                         <span><strong>Cargo Capacity:</strong></span>
                         <span class="vehicle-weight-text"></span>
                     </div>
                     <div class="weight-bar"><div class="weight-fill"></div></div>
-                    <div class="ws-overweight-warning">⚠️ OVERLOADED!</div>
+                    <div class="ws-overweight-warning"><i class="fas fa-triangle-exclamation"></i> OVERLOADED!</div>
                 </div>`);
-            cargoTab.find(".items-header").first().after(container);
+            const header = cargoTab.querySelector(".items-header");
+            if (header) header.after(container);
+            else cargoTab.prepend(container);
         }
 
-        const overweight = weightData.status === "overweight";
-        container.toggleClass("overweight", overweight);
-        container.find(".vehicle-weight-text").html(this._vehicleCapText(weightData));
-        container.find(".weight-fill").css({
-            width: `${Math.min(weightData.percentage, 100)}%`,
-            background: this.getWeightBarColor(weightData.percentage)
-        });
+        container.classList.toggle("overweight", weightData.status === "overweight");
+        container.querySelector(".vehicle-weight-text").innerHTML = this._vehicleCapText(weightData);
+        this.fillWeightBar(container, weightData);
         this._bindVehicleCapEdit(actor, container);
     }
 
@@ -1341,51 +1732,46 @@ class WeightSystem {
     }
 
     static _bindVehicleCapEdit(actor, container) {
-        if (!game.user.isGM || !container || container.length === 0) return;
-        container.find(".vehicle-cap-value").off("click.weight-system").on("click.weight-system", (event) => {
+        if (!game.user.isGM) return;
+        container.querySelector(".vehicle-cap-value")?.addEventListener("click", (event) => {
             event.preventDefault();
             event.stopPropagation();
-            this._beginVehicleCapEdit(actor, $(event.currentTarget));
+            this._beginVehicleCapEdit(actor, event.currentTarget);
         });
     }
 
-    static _beginVehicleCapEdit(actor, $el) {
-        const base = parseFloat($el.attr("data-base")) || 0;
-        const $input = $(`<input type="number" class="vehicle-cap-input" value="${base}" step="1" min="0">`);
-        $el.replaceWith($input);
-        $input.trigger("focus").trigger("select");
+    static _beginVehicleCapEdit(actor, element) {
+        const base = parseFloat(element.dataset.base) || 0;
+        const input = createElement(`<input type="number" class="vehicle-cap-input" value="${base}" step="1" min="0">`);
+        element.replaceWith(input);
+        input.focus();
+        input.select();
 
-        const restore = () => {
+        let finished = false;
+        const finish = async (save) => {
+            if (finished) return;
+            finished = true;
+            const value = parseFloat(input.value);
+            if (save && Number.isFinite(value) && value >= 0 && value !== actor.getFlag(MODULE_ID, "vehicleCapacity")) {
+                await actor.setFlag(MODULE_ID, "vehicleCapacity", value);
+                return;
+            }
             const sheet = actor.sheet;
             if (sheet?.rendered) this.updateVehicleWeightDisplayOnly(actor, sheet.element);
         };
-        const commit = async () => {
-            $input.off();
-            const val = parseFloat($input.val());
-            if (Number.isFinite(val) && val >= 0) {
-                await actor.setFlag(MODULE_ID, "vehicleCapacity", val);
-            } else {
-                restore();
-            }
-        };
 
-        $input.on("keydown", (event) => {
-            if (event.key === "Enter") {
-                event.preventDefault();
-                $input.off("blur");
-                commit();
-            } else if (event.key === "Escape") {
-                event.preventDefault();
-                $input.off();
-                restore();
-            }
+        input.addEventListener("change", (event) => event.stopPropagation());
+        input.addEventListener("blur", () => finish(true));
+        input.addEventListener("keydown", (event) => {
+            if (event.key !== "Enter" && event.key !== "Escape") return;
+            event.preventDefault();
+            event.stopPropagation();
+            finish(event.key === "Enter");
         });
-        $input.on("blur", commit);
     }
 
     static async updateVehicleWeightDisplayOnly(actor, html) {
-        const cargoTab = html.find('.tab[data-tab="cargo"]');
-        if (cargoTab.find(".weight-system-container.vehicle-weight").length === 0) return;
+        if (!findTab(html, "cargo")?.querySelector(".weight-system-container.vehicle-weight")) return;
         const ctx = this.buildContext(actor, { vehicle: true });
         this.renderVehicleWeightDisplay(html, actor, this.calculateVehicleWeightSync(actor, ctx));
         this.applyVehicleDecorations(html, ctx);
@@ -1398,62 +1784,56 @@ class WeightSystem {
     }
 
     static applyVehicleCargoWeights(html, ctx) {
-        const cargoTab = html.find('.tab[data-tab="cargo"]');
-        if (cargoTab.length === 0) return;
-        cargoTab.find(".weight-inline-display").remove();
-        cargoTab.find(".item[data-item-id]").each((i, el) => {
-            const item = ctx.actor.items.get(el.dataset.itemId);
-            if (!item) return;
+        const cargoTab = findTab(html, "cargo");
+        if (!cargoTab) return;
+        cargoTab.querySelectorAll(".weight-inline-display").forEach(el => el.remove());
+        for (const row of cargoTab.querySelectorAll(".item[data-item-id]")) {
+            const item = ctx.actor.items.get(row.dataset.itemId);
+            if (!item) continue;
             const result = this.computeItem(ctx, item);
-            if (result.base <= 0) return;
-            $(el).find(".item-properties").first().prepend(this.weightLabelHtml(result, "property ws-vehicle-label"));
-        });
+            if (result.base <= 0) continue;
+            row.querySelector(".item-properties")?.prepend(createElement(this.weightLabelHtml(result, "property ws-vehicle-label")));
+        }
     }
 
     static applyVehicleWeaponsArmorWeights(html, ctx) {
-        const weaponsTab = html.find('.tab[data-tab="weapons"]');
-        if (weaponsTab.length === 0) return;
-        weaponsTab.find(".weight-inline-display").remove();
-        weaponsTab.find(".item[data-item-id]").each((i, el) => {
-            const item = ctx.actor.items.get(el.dataset.itemId);
-            if (!item || (item.type !== "weapon" && item.type !== "armor")) return;
+        const weaponsTab = findTab(html, "weapons");
+        if (!weaponsTab) return;
+        weaponsTab.querySelectorAll(".weight-inline-display").forEach(el => el.remove());
+        for (const row of weaponsTab.querySelectorAll(".item[data-item-id]")) {
+            const item = ctx.actor.items.get(row.dataset.itemId);
+            if (!item || (item.type !== "weapon" && item.type !== "armor")) continue;
             const result = this.computeItem(ctx, item);
-            if (result.base <= 0) return;
-            const label = this.weightLabelHtml(result, "ws-vehicle-weapon-label");
-            const row = $(el);
-            const badge = row.find(".mounted-badge").first();
-            if (badge.length) badge.after(label);
-            else if (row.find(".item-controls").length) row.find(".item-controls").first().append(label);
-            else row.find(".item-properties").first().append(label);
-        });
+            if (result.base <= 0) continue;
+            const label = createElement(this.weightLabelHtml(result, "ws-vehicle-weapon-label"));
+            const badge = row.querySelector(".mounted-badge");
+            if (badge) badge.after(label);
+            else (row.querySelector(".item-controls") ?? row.querySelector(".item-properties"))?.append(label);
+        }
     }
 
     static applyVehicleContainerIndicators(html, ctx) {
-        const cargoTab = html.find('.tab[data-tab="cargo"]');
-        if (cargoTab.length === 0) return;
-        cargoTab.find(".vehicle-container-indicator, .vehicle-contained-indicator").remove();
+        const cargoTab = findTab(html, "cargo");
+        if (!cargoTab) return;
+        cargoTab.querySelectorAll(".vehicle-container-indicator, .vehicle-contained-indicator").forEach(el => el.remove());
 
         for (const [id, entry] of ctx.containers) {
-            const row = cargoTab.find(`.item[data-item-id="${id}"]`).first();
-            if (row.length === 0) continue;
             const { data } = entry;
             const load = this.containerLoad(ctx, id);
             const percentage = data.capacity > 0 ? Math.min((load / data.capacity) * 100, 100) : (load > 0 ? 100 : 0);
-            row.find(".item-details").first().append(`
+            cargoTab.querySelector(`.item[data-item-id="${id}"] .item-details`)?.append(createElement(`
                 <div class="vehicle-container-indicator">
                     <span class="ws-container-label">${this.renderContainerIcon(data.icon)} ${CONTAINER_SHORT_LABELS[data.containerType] || "CONT"}:</span>
                     <div class="ws-container-bar ws-small" data-tooltip="${esc(`${fmt(load)}/${fmt(data.capacity)} units`)}">
                         <div class="ws-container-fill" style="width: ${percentage}%; background: ${this.getWeightBarColor(percentage)};"></div>
                     </div>
-                </div>`);
+                </div>`));
         }
 
         for (const [itemId, containerId] of ctx.containedIn) {
-            const row = cargoTab.find(`.item[data-item-id="${itemId}"]`).first();
-            if (row.length === 0) continue;
             const entry = ctx.containers.get(containerId);
-            row.find(".item-name").first().prepend(
-                `<span class="vehicle-contained-indicator" data-tooltip="${esc(`In container: ${entry.item.name}`)}">↳ ${this.renderContainerIcon(entry.data.icon)}</span>`);
+            cargoTab.querySelector(`.item[data-item-id="${itemId}"] .item-name`)?.prepend(createElement(
+                `<span class="vehicle-contained-indicator" data-tooltip="${esc(`In container: ${entry.item.name}`)}">↳ ${this.renderContainerIcon(entry.data.icon)}</span>`));
         }
     }
 
@@ -1473,6 +1853,8 @@ class WeightSystem {
         if (!game.settings.get(MODULE_ID, "enableWeightSystem")) return;
         const actor = item.parent;
         if (!actor || actor.documentName !== "Actor") return;
+        this.scheduleInjurySync(actor);
+        this.scheduleImmobileRefresh(actor);
         const sheet = actor.sheet;
         if (!sheet?.rendered) return;
 
@@ -1501,10 +1883,145 @@ class WeightSystem {
         if (updates.length) await actor.updateEmbeddedDocuments("Item", updates);
     }
 
+    static BAG_MOVE_TIMEOUT = 15000;
+    static bagCopies = new Map();
+    static bagMoves = new Map();
+
+    static patchBagStacking(actor) {
+        let proto = Object.getPrototypeOf(actor);
+        while (proto && !Object.hasOwn(proto, "automaticallyStackItems")) proto = Object.getPrototypeOf(proto);
+        const original = proto?.automaticallyStackItems;
+        if (typeof original !== "function" || original._wsKeepsBags) return;
+        const patched = function (newItem) {
+            if (WeightSystem.isFilledBagElsewhere(newItem, this)) return [];
+            return original.call(this, newItem);
+        };
+        patched._wsKeepsBags = true;
+        proto.automaticallyStackItems = patched;
+    }
+
+    static isFilledBagElsewhere(newItem, target) {
+        const id = newItem?._id;
+        if (!id || newItem.flags?.[MODULE_ID]?.isContainer !== true) return false;
+        for (const actor of [...game.actors, ...Object.values(game.actors.tokens)]) {
+            if (!actor || actor.uuid === target.uuid || !this.isContainer(actor.items.get(id))) continue;
+            if (actor.items.some(i => i.getFlag(MODULE_ID, "containedIn") === id)) return true;
+        }
+        return false;
+    }
+
+    static trackBagCopy(item, data, options) {
+        if (!data?._id || !this.isContainer(item) || item.parent?.documentName !== "Actor") return;
+        this.bagCopies.set(data._id, {
+            name: item.name,
+            parentUuid: item.parent.uuid,
+            keepId: options?.keepId === true,
+            time: Date.now(),
+            bag: null
+        });
+    }
+
+    static matchBagCopy(item, userId) {
+        if (userId !== game.user.id || !this.isContainer(item) || !item.parent) return;
+        for (const copy of this.bagCopies.values()) {
+            if (copy.bag || copy.name !== item.name || copy.parentUuid !== item.parent.uuid) continue;
+            copy.bag = item;
+            return;
+        }
+    }
+
+    static isPaidTrade(source, copy) {
+        return source.type === "container" && !copy.keepId && !source.getFlag(game.system.id, "items-free");
+    }
+
+    static trackBagMove(item, options) {
+        const source = item.parent;
+        const copy = this.bagCopies.get(item.id);
+        if (!copy || source?.documentName !== "Actor") return;
+        this.bagCopies.delete(item.id);
+        const fresh = Date.now() - copy.time < this.BAG_MOVE_TIMEOUT;
+        if (!fresh || !copy.bag?.parent || copy.bag.parent.uuid === source.uuid) return;
+        if (!options?.deleteInstalled || this.isPaidTrade(source, copy)) return;
+        const contents = this.buildContext(source).containers.get(item.id)?.contents ?? [];
+        if (contents.length) this.bagMoves.set(item.id, { bag: copy.bag, contentIds: contents.map(i => i.id) });
+    }
+
+    static toTransferData(item, newId, bagId) {
+        const data = item.toObject();
+        data._id = newId;
+        data.flags ??= {};
+        if (item.system?.hasInstalled && typeof item.createInstalledObjectData === "function") {
+            foundry.utils.setProperty(data.flags, `${game.system.id}.cprInstallTree`, item.createInstalledObjectData());
+        }
+        foundry.utils.setProperty(data.flags, `${MODULE_ID}.containedIn`, bagId);
+        delete data.flags[VAS_ID];
+        return data;
+    }
+
+    static async moveBagContents(source, bag, contentIds) {
+        const target = bag.parent;
+        const items = contentIds.map(id => source.items.get(id)).filter(Boolean);
+        const newIds = new Map(items.map(i => [i.id, target.items.has(i.id) ? foundry.utils.randomID() : i.id]));
+        await target.createEmbeddedDocuments(
+            "Item",
+            items.map(i => this.toTransferData(i, newIds.get(i.id), bag.id)),
+            { keepId: true, createInstalled: true, CPRsplitStack: true, cprSkipMookAutoInstall: true }
+        );
+
+        const moved = items.filter(i => target.items.has(newIds.get(i.id)));
+        const movedIds = new Set(moved.map(i => i.id));
+        const deleteIds = new Set();
+        const updates = [];
+        for (const item of moved) {
+            const loadedElsewhere = item.type === "ammo"
+                && source.items.some(i => !movedIds.has(i.id) && i.system?.installedItems?.list?.includes(item.id));
+            if (loadedElsewhere) {
+                updates.push({ _id: item.id, "system.amount": 0, [`flags.${MODULE_ID}.-=containedIn`]: null });
+                continue;
+            }
+            deleteIds.add(item.id);
+            if (!item.system?.hasInstalled) continue;
+            for (const child of item.recursiveGetAllInstalledItems()) {
+                if (child.type !== "ammo" || child.system.amount === 0) deleteIds.add(child.id);
+            }
+        }
+        if (updates.length) await source.updateEmbeddedDocuments("Item", updates);
+        if (deleteIds.size) {
+            await source.deleteEmbeddedDocuments("Item", [...deleteIds], { unloadAmmo: false, deleteInstalled: true });
+        }
+
+        if (moved.length < items.length) {
+            WeightSystem.notify("warn", `Some items in ${bag.name} could not be moved and stayed with ${source.name}.`);
+        } else {
+            WeightSystem.notify("info", `${bag.name} moved to ${target.name} with its contents (${moved.length} items)`, { fullOnly: true });
+        }
+    }
+
+    static async cleanupAfterItemCreate(item, userId) {
+        if (userId !== game.user.id) return;
+        const actor = item.parent;
+        if (!actor || actor.documentName !== "Actor") return;
+        const containerId = item.getFlag(MODULE_ID, "containedIn");
+        if (!containerId || this.isContainer(actor.items.get(containerId))) return;
+        try {
+            await item.unsetFlag(MODULE_ID, "containedIn");
+        } catch (e) {
+            console.warn("Weight System: Could not clear the old container of a moved item", e);
+        }
+    }
+
     static async cleanupAfterItemDelete(item, userId) {
         if (userId !== game.user.id) return;
         const actor = item.parent;
         if (!actor || actor.documentName !== "Actor" || !this.isContainer(item)) return;
+        const move = this.bagMoves.get(item.id);
+        this.bagMoves.delete(item.id);
+        try {
+            if (move) await this.moveBagContents(actor, move.bag, move.contentIds);
+        } catch (e) {
+            console.error("Weight System: Could not move the contents of a container", e);
+            WeightSystem.notify("warn", `Some items in ${item.name} could not be moved and stayed with ${actor.name}.`);
+        }
         try {
             await this.clearContents(actor, item.id);
         } catch (e) {
@@ -1543,9 +2060,6 @@ class WeightSystem {
         const containerData = this.getContainerData(item);
         const capacityBonus = num(item.getFlag(MODULE_ID, "capacityBonus")?.value, 0);
         const upgradeData = item.getFlag(MODULE_ID, "upgradeData") || {};
-
-        const currentActiveTab = app._tabs?.[0]?.active || html.find(".sheet-tabs .item.active").data("tab");
-        if (currentActiveTab) this.itemActiveTabs.set(item.id, currentActiveTab);
 
         let fields = `
             <div class="weight-system-fields">
@@ -1638,34 +2152,21 @@ class WeightSystem {
         }
         fields += "</div>";
 
-        html.find(".weight-system-fields").remove();
-        const locations = ['.tab[data-tab="description"]', ".item-properties", ".editor-container", ".sheet-body", ".window-content form", ".window-content", "form"];
-        let inserted = false;
-        for (const selector of locations) {
-            const location = html.find(selector).first();
-            if (location.length > 0) {
-                location.prepend(fields);
-                inserted = true;
-                break;
-            }
-        }
-        if (!inserted) {
-            console.warn("Weight System: Could not find insertion point for item sheet");
-            return;
-        }
-
-        const savedTab = this.itemActiveTabs.get(item.id);
-        if (savedTab) {
-            const tabController = app._tabs?.[0];
-            if (tabController?.activate) tabController.activate(savedTab);
-            else html.find(`.item[data-tab="${savedTab}"] a, a.item[data-tab="${savedTab}"]`).trigger("click");
-        }
-        html.find(".sheet-tabs .item").on("click", (event) => {
-            const tab = $(event.currentTarget).data("tab");
-            if (tab) this.itemActiveTabs.set(item.id, tab);
-        });
-
+        const element = toElement(html);
+        const target = element?.querySelector(".window-content") ?? element;
+        if (!target) return;
+        target.querySelector(".weight-system-fields")?.remove();
+        const panel = createElement(fields);
+        target.append(panel);
         if (!editable) return;
+
+        panel.addEventListener("change", (event) => event.stopPropagation());
+        panel.addEventListener("keydown", (event) => {
+            if (event.key !== "Enter" || !event.target.matches("input")) return;
+            event.preventDefault();
+            event.target.blur();
+        });
+        const on = (selector, type, handler) => panel.querySelectorAll(selector).forEach(el => el.addEventListener(type, handler));
 
         const setFlag = (key, value, options = { render: false }) =>
             item.update({ [`flags.${MODULE_ID}.${key}`]: value }, options);
@@ -1681,15 +2182,15 @@ class WeightSystem {
             }
         };
 
-        html.find(".weight-input").on("change", safely(async (event) => {
+        on(".weight-input", "change", safely(async (event) => {
             await setFlag("weight", { value: Math.max(0, num(event.target.value, 0)) });
         }));
 
-        html.find(".capacity-bonus-input").on("change", safely(async (event) => {
+        on(".capacity-bonus-input", "change", safely(async (event) => {
             await setFlag("capacityBonus", { value: Math.max(0, num(event.target.value, 0)) });
         }));
 
-        html.find(".container-checkbox").on("change", safely(async (event) => {
+        on(".container-checkbox", "change", safely(async (event) => {
             if (event.target.checked) {
                 const existing = item.getFlag(MODULE_ID, "containerData");
                 const update = { [`flags.${MODULE_ID}.isContainer`]: true };
@@ -1708,7 +2209,7 @@ class WeightSystem {
             }
         }));
 
-        html.find(".container-type-select").on("change", safely(async (event) => {
+        on(".container-type-select", "change", safely(async (event) => {
             const type = event.target.value;
             await updateContainerData({
                 containerType: type,
@@ -1718,36 +2219,36 @@ class WeightSystem {
             }, {});
         }));
 
-        html.find(".weight-reduction-input").on("change", safely(async (event) => {
+        on(".weight-reduction-input", "change", safely(async (event) => {
             const reduction = Math.min(1, Math.max(0, num(event.target.value, 1)));
             event.target.value = reduction;
             await updateContainerData({ weightReduction: reduction });
         }));
 
-        html.find(".capacity-input").on("change", safely(async (event) => {
+        on(".capacity-input", "change", safely(async (event) => {
             const capacity = Math.max(0, num(event.target.value, 50));
             event.target.value = capacity;
             await updateContainerData({ capacity });
         }));
 
-        html.find(".icon-option").on("click", safely(async (event) => {
+        on(".icon-option", "click", safely(async (event) => {
             event.preventDefault();
-            const icon = this.normalizeIcon(event.currentTarget.dataset.icon);
+            const button = event.currentTarget;
+            const icon = this.normalizeIcon(button.dataset.icon);
             await updateContainerData({ icon });
-            html.find(".icon-option").removeClass("selected");
-            $(event.currentTarget).addClass("selected");
+            button.closest(".container-icon-picker").querySelectorAll(".icon-option").forEach(el => el.classList.toggle("selected", el === button));
         }));
 
-        html.find(".weightless-when-attached").on("change", safely(async (event) => {
+        on(".weightless-when-attached", "change", safely(async (event) => {
             const current = item.getFlag(MODULE_ID, "upgradeData") || {};
             await setFlag("upgradeData", { ...current, weightlessWhenAttached: event.target.checked });
         }));
 
-        html.find(".additional-weight-input").on("change", safely(async (event) => {
+        on(".additional-weight-input", "change", safely(async (event) => {
             const current = item.getFlag(MODULE_ID, "upgradeData") || {};
             const parsed = parseAdjustment(event.target.value);
             if (!parsed) {
-                ui.notifications.warn(`"${event.target.value}" isn't a valid adjustment. Use a number like -1 or a percentage like -20%.`);
+                WeightSystem.notify("warn", `"${event.target.value}" isn't a valid adjustment. Use a number like -1 or a percentage like -20%.`);
                 event.target.value = formatAdjustment(current);
                 return;
             }
@@ -1772,7 +2273,7 @@ class WeightSystem {
     }
 
     static async recalculateWeightsFromDirectory(actor) {
-        ui.notifications.info("Syncing weights...");
+        WeightSystem.notify("info", "Syncing weights...", { fullOnly: true });
         const field = `flags.${MODULE_ID}`;
 
         const byName = new Map();
@@ -1799,7 +2300,7 @@ class WeightSystem {
             if (match) matches.push({ item, ...match });
         }
         if (matches.length === 0) {
-            ui.notifications.warn("No matching items found in weighted compendiums or Items Directory.");
+            WeightSystem.notify("warn", "No matching items found in weighted compendiums or Items Directory.");
             return;
         }
 
@@ -1810,22 +2311,19 @@ class WeightSystem {
 
         let overwrite = true;
         if (conflicts.length > 0) {
-            const choice = await new Promise(resolve => {
-                new Dialog({
-                    title: "Sync Weights",
-                    content: `<p>${conflicts.length} item(s) already have a different weight set:</p>
-                        <p class="ws-hint">${conflicts.slice(0, 10).map(c => esc(c.item.name)).join(", ")}${conflicts.length > 10 ? ", ..." : ""}</p>
-                        <p>Overwrite them, or only fill in items without a weight?</p>`,
-                    buttons: {
-                        overwrite: { icon: '<i class="fas fa-rotate"></i>', label: "Overwrite", callback: () => resolve("overwrite") },
-                        fill: { icon: '<i class="fas fa-fill-drip"></i>', label: "Only Missing", callback: () => resolve("fill") },
-                        cancel: { icon: '<i class="fas fa-times"></i>', label: "Cancel", callback: () => resolve(null) }
-                    },
-                    default: "fill",
-                    close: () => resolve(null)
-                }).render(true);
+            const choice = await DialogV2.wait({
+                window: { title: "Sync Weights" },
+                position: { width: 400 },
+                content: `<p>${conflicts.length} item(s) already have a different weight set:</p>
+                    <p class="ws-hint">${conflicts.slice(0, 10).map(c => esc(c.item.name)).join(", ")}${conflicts.length > 10 ? ", ..." : ""}</p>
+                    <p>Overwrite them, or only fill in items without a weight?</p>`,
+                buttons: [
+                    { action: "overwrite", icon: "fas fa-rotate", label: "Overwrite" },
+                    { action: "fill", icon: "fas fa-fill-drip", label: "Only Missing", default: true },
+                    { action: "cancel", icon: "fas fa-times", label: "Cancel" }
+                ]
             });
-            if (!choice) return;
+            if (!choice || choice === "cancel") return;
             overwrite = choice === "overwrite";
         }
 
@@ -1848,11 +2346,11 @@ class WeightSystem {
         }
 
         if (updates.length === 0) {
-            ui.notifications.info("All matching items are already up to date.");
+            WeightSystem.notify("info", "All matching items are already up to date.");
             return;
         }
         await actor.updateEmbeddedDocuments("Item", updates);
-        ui.notifications.info(`Synced ${updates.length} item(s).`);
+        WeightSystem.notify("info", `Synced ${updates.length} item(s).`, { fullOnly: true });
         console.log(`Weight System: Sync complete. ${matches.length} matched (${compendiumSources} compendium entries scanned), ${updates.length} updated.`);
     }
 
@@ -1924,7 +2422,7 @@ class WeightSystem {
     static async cloneCompendiumWithWeights(sourcePackName, weights, laxMatching = false) {
         const sourcePack = game.packs.get(sourcePackName);
         if (!sourcePack) {
-            ui.notifications.error(`Compendium "${sourcePackName}" not found!`);
+            WeightSystem.notify("error", `Compendium "${sourcePackName}" not found!`);
             return;
         }
 
@@ -1934,15 +2432,15 @@ class WeightSystem {
 
         const existing = game.packs.get(`world.${newName}`);
         if (existing) {
-            const confirm = await Dialog.confirm({
-                title: "Overwrite?",
+            const confirm = await DialogV2.confirm({
+                window: { title: "Overwrite?" },
                 content: `<p>"${esc(newLabel)}" exists. Delete and recreate?</p>`
             });
             if (!confirm) return;
             await existing.deleteCompendium();
         }
 
-        ui.notifications.info(`Creating "${newLabel}"...`);
+        WeightSystem.notify("info", `Creating "${newLabel}"...`, { fullOnly: true });
 
         const folderName = "Weighted Compendiums";
         let folder = game.folders.find(f => f.name === folderName && f.type === "Compendium");
@@ -1951,7 +2449,7 @@ class WeightSystem {
             console.log(`Weight System: Created folder "${folderName}"`);
         }
 
-        const newPack = await CompendiumCollection.createCompendium({
+        const newPack = await foundry.documents.collections.CompendiumCollection.createCompendium({
             name: newName,
             label: newLabel,
             type: meta.type,
@@ -2025,32 +2523,35 @@ class WeightSystem {
 
         await Item.createDocuments(itemsToCreate, { pack: newPack.collection });
 
-        ui.notifications.info(`Done! ${weightedCount} weighted, ${containerCount} containers, ${upgradeCount} upgrades, ${bonusCount} capacity bonuses.`);
+        WeightSystem.notify("info", `Done! ${weightedCount} weighted, ${containerCount} containers, ${upgradeCount} upgrades, ${bonusCount} capacity bonuses.`, { fullOnly: true });
         console.log(`Weight System: Cloned ${sourcePackName} -> ${newPack.collection}`);
     }
 
     static async openCompendiumClonerDialog() {
         const packs = game.packs.filter(p => p.metadata.type === "Item");
         if (!packs.length) {
-            ui.notifications.warn("No item compendiums found!");
+            WeightSystem.notify("warn", "No item compendiums found!");
             return;
         }
 
         const options = packs.map(p => `<option value="${esc(p.collection)}">${esc(p.metadata.label)}</option>`).join("");
-        const run = async (html, lax) => {
-            const pack = html.find('[name="pack"]').val();
+        const clone = async (packName, lax) => {
             const weights = await WeightSystem.loadDefaultWeights();
             if (!Object.keys(weights).length) {
-                ui.notifications.error("No weights in default-weights.json!");
+                WeightSystem.notify("error", "No weights in default-weights.json!");
                 return;
             }
-            await WeightSystem.cloneCompendiumWithWeights(pack, weights, lax);
+            await WeightSystem.cloneCompendiumWithWeights(packName, weights, lax);
+        };
+        const run = (lax) => (event, button) => {
+            clone(button.form.elements.pack.value, lax);
         };
 
-        new Dialog({
-            title: "Clone Compendium with Weights",
+        DialogV2.wait({
+            window: { title: "Clone Compendium with Weights" },
+            position: { width: 440 },
             content: `
-                <form class="ws-cloner-form">
+                <div class="ws-cloner-form">
                     <div class="ws-cloner-row">
                         <label><strong>Select Compendium:</strong></label>
                         <select name="pack">${options}</select>
@@ -2059,17 +2560,16 @@ class WeightSystem {
                         Creates a copy with weights from:<br>
                         <code>modules/${MODULE_ID}/data/default-weights.json</code>
                     </p>
-                </form>`,
-            buttons: {
-                lax: { icon: '<i class="fas fa-copy"></i>', label: "Lax Clone", callback: (html) => run(html, true) },
-                strict: { icon: '<i class="fas fa-copy"></i>', label: "Strict Clone", callback: (html) => run(html, false) }
-            },
-            default: "strict",
-            render: (html) => {
-                html.find('button[data-button="lax"]').attr("data-tooltip", 'Whole-word matching: "Viper" will also match "Militech Viper" (longest match wins)');
-                html.find('button[data-button="strict"]').attr("data-tooltip", "Exact matching: Only items with identical names receive weights");
+                </div>`,
+            buttons: [
+                { action: "lax", icon: "fas fa-copy", label: "Lax Clone", callback: run(true) },
+                { action: "strict", icon: "fas fa-copy", label: "Strict Clone", default: true, callback: run(false) }
+            ],
+            render: (event, dialog) => {
+                dialog.element.querySelector('button[data-action="lax"]').dataset.tooltip = 'Whole-word matching: "Viper" will also match "Militech Viper" (longest match wins)';
+                dialog.element.querySelector('button[data-action="strict"]').dataset.tooltip = "Exact matching: Only items with identical names receive weights";
             }
-        }).render(true);
+        });
     }
 }
 

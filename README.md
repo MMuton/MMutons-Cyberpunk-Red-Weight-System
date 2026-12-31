@@ -17,6 +17,8 @@
 
 This module has been created to add some depth to looting and perhaps even to balance out player inventories. Inspired by the Pathfinder 2e system.
 
+Version 2.7 and later require Foundry VTT V13 and Cyberpunk RED - CORE v0.93 or newer. For Foundry V12, use version 2.6.
+
 ## Features
 
 Note: The values given below can be changed in the settings.
@@ -29,8 +31,9 @@ Note: The values given below can be changed in the settings.
 * Container system: Either use a multi-purpose bag like a carryall and reduce the weight of everything inside by 50%,
 or use a specialized bag such as a MedTech Bag and reduce the weight of the stored drug items to 0.
 * Containers get their own **Containers** section on the Gear tab (just above the Gear category), with each bag's contents listed under it (collapsible). This can be turned off per user with the **Group Items Under Their Container** setting, which keeps items in their normal categories with a container marker instead.
-* Drag an item onto a container (or onto an item already inside it) to put it in; drag a stored item anywhere else on the Gear tab to take it out. Right-click still works too.
+* Drag an item onto a container (or onto an item already inside it) to put it in; drag a stored item anywhere else on the Gear tab to take it out. Right-click works too.
 * While you drag an item, containers light up: **yellow** = can take it, **green** = you're hovering over one that can, **red** = wrong type, full, or not allowed.
+* Moving a container to another character, a mook, a vehicle or a loot/stash container takes everything inside along with it. When a container is bought from or sold to a shop, only the container itself changes hands and its contents stay with the seller.
 * Containers can't be put inside other containers, and installed items (cyberware, attachments, programs) can't be stored.
 * All weights are in **units**.
 
