@@ -17,7 +17,7 @@
 
 This module has been created to add some depth to looting and perhaps even to balance out player inventories. Inspired by the Pathfinder 2e system.
 
-Version 2.7 and later require Foundry VTT V13 and Cyberpunk RED - CORE v0.93 or newer. For Foundry V12, use version 2.6.
+Version 2.7 and later require Foundry VTT V13 and Cyberpunk RED - CORE v0.93 or newer. For Foundry V12, use version 2.4 instead.
 
 ## Features
 
