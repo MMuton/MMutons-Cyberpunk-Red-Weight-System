@@ -32,7 +32,7 @@
     }
   ],
   "url": "https://github.com/MMuton/MMutons-Cyberpunk-Red-Weight-System",
-  "manifest": "https://raw.githubusercontent.com/MMuton/MMutons-Cyberpunk-Red-Weight-System/main/module.json",
-  "download": "https://github.com/MMuton/MMutons-Cyberpunk-Red-Weight-System/archive/refs/heads/main.zip",
-  "changelog": "https://raw.githubusercontent.com/MMuton/MMutons-Cyberpunk-Red-Weight-System/main/CHANGELOG.md"
+  "manifest": "https://raw.githubusercontent.com/MMuton/MMutons-Cyberpunk-Red-Weight-System/v12/module.json",
+  "download": "https://github.com/MMuton/MMutons-Cyberpunk-Red-Weight-System/archive/refs/heads/v12.zip",
+  "changelog": "https://raw.githubusercontent.com/MMuton/MMutons-Cyberpunk-Red-Weight-System/v12/CHANGELOG.md",
 }
